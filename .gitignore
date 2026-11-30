@@ -24,3 +24,8 @@ Thumbs.db
 # devtools backup
 devtools_backup/
 devtools/memory/
+
+# Developer-only Go workspace overrides. Keep them uncommitted so a fresh
+# clone resolves the released module version instead of a local checkout.
+/go.work
+/go.work.sum
