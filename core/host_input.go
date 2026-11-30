@@ -58,24 +58,38 @@ func (h *HostInput) pointer(evt *event.Event) {
 		h.acquireFocus(hit)
 		if hit != InvalidElementID {
 			d.Dispatch(hit, evt)
-			h.pressed = hit
-			// §1: publish the press on pointer-down so every renderer can
-			// respond immediately, before the synthesized click on release.
-			h.Tree.SetPressed(h.Tree.InteractiveTarget(hit))
+			// Only the primary button starts the click gesture. A secondary
+			// press must reach handlers (context menus, etc.) without claiming
+			// pointer capture, publishing a pressed highlight, or producing a
+			// synthetic MouseClick on release.
+			if evt.Button == event.MouseButtonLeft {
+				h.pressed = hit
+				// §1: publish the press on pointer-down so every renderer can
+				// respond immediately, before the synthesized click on release.
+				h.Tree.SetPressed(h.Tree.InteractiveTarget(hit))
+			}
 		}
 	case event.MouseUp:
-		target := h.pressed
-		if target == InvalidElementID {
-			target = hit
+		target := hit
+		if evt.Button == event.MouseButtonLeft && h.pressed != InvalidElementID {
+			// Only a primary release belongs to the captured gesture. A
+			// secondary release must go to whatever is under the pointer,
+			// not to the element still holding the left-button capture.
+			target = h.pressed
 		}
 		if target != InvalidElementID {
 			d.Dispatch(target, evt)
-			if h.pressed != InvalidElementID && h.pressed == hit {
-				click := *evt
-				click.Type = event.MouseClick
-				click.Phase = 0
-				d.Dispatch(target, &click)
-			}
+		}
+		if evt.Button != event.MouseButtonLeft {
+			// Keep any in-flight primary gesture alive; a right release is
+			// neither a click nor a cancellation of a left drag.
+			break
+		}
+		if h.pressed != InvalidElementID && h.pressed == hit {
+			click := *evt
+			click.Type = event.MouseClick
+			click.Phase = 0
+			d.Dispatch(target, &click)
 		}
 		h.pressed = InvalidElementID
 		h.Tree.SetPressed(InvalidElementID)

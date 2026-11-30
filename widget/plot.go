@@ -430,6 +430,14 @@ func (p *Plot) inArea(x, y float32) bool {
 
 func (p *Plot) Draw(buf *render.CommandBuffer) {
 	b := p.Bounds()
+	// A hidden plot must not paint anything. plotBounds() falls back to the
+	// canvas' intrinsic size when the layout is empty, so without this guard
+	// a zero-bounds Plot still emitted two dark 1px axis rectangles at the
+	// window origin. Hosts that hide inactive views by zeroing their bounds
+	// (the common tab pattern) saw a stray L-shaped line over other widgets.
+	if b.IsEmpty() {
+		return
+	}
 	if b.Width >= 2 && b.Height >= 2 {
 		p.canvas.SetSize(int(b.Width), int(b.Height))
 		p.tree.SetLayout(p.canvas.ElementID(), core.LayoutResult{Bounds: b})

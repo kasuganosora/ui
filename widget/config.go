@@ -108,6 +108,27 @@ func emitText(cfg *Config, buf *render.CommandBuffer, text string, x, y, size, m
 	cfg.TextRenderer.DrawText(buf, text, x, y, size, maxW, color, opacity)
 }
 
+// emitTextExact draws text with zero letter-spacing. Grid surfaces (hex dumps,
+// code views, column tables) compute their hit targets and highlight rects from
+// a fixed measured advance; §15 optical tracking is applied per glyph, so it
+// accumulates across a row and silently desynchronises the rendered columns
+// from those targets. Such widgets opt into this helper instead of emitText;
+// ordinary labels keep their size-specific tracking.
+func emitTextExact(cfg *Config, buf *render.CommandBuffer, text string, x, y, size, maxW float32, color uimath.Color, opacity float32, z int32) {
+	if cfg == nil || cfg.TextRenderer == nil || text == "" {
+		return
+	}
+	if tracked, ok := cfg.TextRenderer.(TrackingTextDrawer); ok {
+		tracked.DrawTextTracked(buf, text, x, y, size, maxW, color, opacity, z, 0)
+		return
+	}
+	if zdraw, ok := cfg.TextRenderer.(ZTextDrawer); ok {
+		zdraw.DrawTextZ(buf, text, x, y, size, maxW, color, opacity, z)
+		return
+	}
+	cfg.TextRenderer.DrawText(buf, text, x, y, size, maxW, color, opacity)
+}
+
 // emitOverlayText draws text into the overlay command list. Backends submit
 // Commands() and Overlays() as two independently z-sorted batches, overlays
 // last. A widget that paints its panel with DrawOverlay therefore hides any

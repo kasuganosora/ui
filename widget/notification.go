@@ -69,13 +69,27 @@ func NewNotification(tree *core.Tree, title, content string, cfg *Config) *Notif
 	return n
 }
 
-func (n *Notification) Title() string                { return n.title }
-func (n *Notification) Content() string              { return n.content }
-func (n *Notification) IsVisible() bool              { return n.visible }
-func (n *Notification) SetTitle(t string)            { n.title = t }
-func (n *Notification) SetContent(c string)          { n.content = c }
-func (n *Notification) SetTheme(t NotificationTheme) { n.theme = t }
-func (n *Notification) SetPosition(x, y float32)     { n.x = x; n.y = y }
+func (n *Notification) Title() string   { return n.title }
+func (n *Notification) Content() string { return n.content }
+func (n *Notification) IsVisible() bool { return n.visible }
+func (n *Notification) Width() float32  { return n.width }
+
+// SetWidth resizes the toast. Text and the close button are measured from
+// n.width on every frame, so this needs no layout of its own.
+func (n *Notification) SetWidth(w float32) {
+	if w > 0 {
+		n.width = w
+		n.tree.MarkDirty(n.id)
+	}
+}
+
+// The setters below mark the widget dirty: a toast reused for successive
+// messages (the common host pattern) would otherwise keep showing the first
+// message until something else invalidated the frame.
+func (n *Notification) SetTitle(t string)            { n.title = t; n.tree.MarkDirty(n.id) }
+func (n *Notification) SetContent(c string)          { n.content = c; n.tree.MarkDirty(n.id) }
+func (n *Notification) SetTheme(t NotificationTheme) { n.theme = t; n.tree.MarkDirty(n.id) }
+func (n *Notification) SetPosition(x, y float32)     { n.x = x; n.y = y; n.tree.MarkDirty(n.id) }
 func (n *Notification) OnClose(fn func())            { n.onClose = fn }
 func (n *Notification) OnCloseBtnClick(fn func())    { n.onCloseBtnClick = fn }
 func (n *Notification) OnDurationEnd(fn func())      { n.onDurationEnd = fn }
@@ -87,6 +101,7 @@ func (n *Notification) Show() {
 	n.visible = true
 	n.startTime = time.Now()
 	n.elapsed = 0
+	n.tree.MarkDirty(n.id)
 }
 
 func (n *Notification) Tick(dt float32) {
@@ -106,6 +121,7 @@ func (n *Notification) Tick(dt float32) {
 
 func (n *Notification) Close() {
 	n.visible = false
+	n.tree.MarkDirty(n.id)
 	if n.onClose != nil {
 		n.onClose()
 	}

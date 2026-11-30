@@ -35,6 +35,29 @@ func NewContextMenu(tree *core.Tree, cfg *Config) *ContextMenu {
 		Base:  NewBase(tree, core.TypeCustom, cfg),
 		width: 180,
 	}
+	// The menu paints at cm.x/cm.y rather than at its own layout bounds, so
+	// without these handlers it was keyboard-only: right-clicking a row opened
+	// a menu that could not actually be clicked. Keep the element bounds in
+	// sync with the painted surface and route pointer events to itemAt().
+	tree.AddHandler(cm.id, event.MouseMove, func(e *event.Event) {
+		if !cm.visible {
+			return
+		}
+		i := cm.itemAt(e.GlobalX, e.GlobalY)
+		if i != cm.highlight {
+			cm.highlight = i
+			cm.tree.MarkDirty(cm.id)
+		}
+	})
+	tree.AddHandler(cm.id, event.MouseClick, func(e *event.Event) {
+		if !cm.visible || e.Button != event.MouseButtonLeft {
+			return
+		}
+		if i := cm.itemAt(e.GlobalX, e.GlobalY); i >= 0 {
+			cm.activate(i)
+			e.StopPropagation()
+		}
+	})
 	bindArrows(tree, cm.id, func(k event.Key) bool {
 		if !cm.visible {
 			return false
@@ -59,6 +82,9 @@ func (cm *ContextMenu) nextItem(dir int) int {
 		return 0
 	}
 	i := cm.highlight
+	if i < 0 {
+		i = 0
+	}
 	for step := 0; step < len(cm.items); step++ {
 		i = (i + dir + len(cm.items)) % len(cm.items)
 		if cm.items[i].Divider || cm.items[i].Disabled {
@@ -81,19 +107,89 @@ func (cm *ContextMenu) activate(i int) {
 	cm.Hide()
 }
 
-func (cm *ContextMenu) IsVisible() bool    { return cm.visible }
-func (cm *ContextMenu) SetWidth(w float32) { cm.width = w }
+func (cm *ContextMenu) IsVisible() bool { return cm.visible }
+
+// SetWidth changes the menu width. When the menu is open the hit rectangle is
+// updated immediately so clicks at the new edge still land on an item.
+func (cm *ContextMenu) SetWidth(w float32) {
+	cm.width = w
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
+}
+
+// MenuRect is the painted menu rectangle, useful for hosts that need to keep
+// the popup inside the window.
+func (cm *ContextMenu) MenuRect() uimath.Rect {
+	return uimath.NewRect(cm.x, cm.y, cm.width, cm.menuHeight())
+}
+
+const (
+	menuItemH float32 = 32
+	menuDivH  float32 = 9
+)
+
+func (cm *ContextMenu) menuHeight() float32 {
+	total := cm.config.SpaceXS * 2
+	for _, item := range cm.items {
+		if item.Divider {
+			total += menuDivH
+		} else {
+			total += menuItemH
+		}
+	}
+	return total
+}
+
+func (cm *ContextMenu) syncBounds() {
+	if cm.visible {
+		cm.tree.SetLayout(cm.id, core.LayoutResult{Bounds: cm.MenuRect()})
+		cm.tree.SetVisible(cm.id, true)
+		cm.tree.SetOverlay(cm.id, true)
+	} else {
+		cm.tree.SetLayout(cm.id, core.LayoutResult{Bounds: uimath.Rect{}})
+		cm.tree.SetVisible(cm.id, false)
+		cm.tree.SetOverlay(cm.id, false)
+	}
+}
+
+// itemAt resolves a pointer position to an enabled menu item, or -1.
+func (cm *ContextMenu) itemAt(gx, gy float32) int {
+	if !cm.visible || gx < cm.x || gx > cm.x+cm.width {
+		return -1
+	}
+	y := cm.y + cm.config.SpaceXS
+	for i, item := range cm.items {
+		h := menuItemH
+		if item.Divider {
+			h = menuDivH
+		}
+		if gy >= y && gy < y+h {
+			if item.Divider || item.Disabled {
+				return -1
+			}
+			return i
+		}
+		y += h
+	}
+	return -1
+}
 
 func (cm *ContextMenu) AddItem(item ContextMenuItem) {
 	cm.items = append(cm.items, item)
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
 }
 
 func (cm *ContextMenu) AddDivider() {
 	cm.items = append(cm.items, ContextMenuItem{Divider: true})
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
 }
 
 func (cm *ContextMenu) ClearItems() {
 	cm.items = cm.items[:0]
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
 }
 
 func (cm *ContextMenu) Items() []ContextMenuItem { return cm.items }
@@ -102,10 +198,25 @@ func (cm *ContextMenu) Show(x, y float32) {
 	cm.x = x
 	cm.y = y
 	cm.visible = true
+	// Keep the first enabled item highlighted so Enter works immediately on
+	// open (the keyboard contract predates mouse support).
+	cm.highlight = -1
+	for i, item := range cm.items {
+		if !item.Divider && !item.Disabled {
+			cm.highlight = i
+			break
+		}
+	}
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
 }
 
 func (cm *ContextMenu) Hide() {
+	// Idempotent on purpose: a menu that was never shown still needs its
+	// bounds/visibility cleared, or it intercepts clicks underneath.
 	cm.visible = false
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
 }
 
 func (cm *ContextMenu) Draw(buf *render.CommandBuffer) {
@@ -118,17 +229,8 @@ func (cm *ContextMenu) Draw(buf *render.CommandBuffer) {
 		return
 	}
 	cfg := cm.config
-	itemH := float32(32)
-	divH := float32(9)
-	totalH := float32(0)
-	for _, item := range cm.items {
-		if item.Divider {
-			totalH += divH
-		} else {
-			totalH += itemH
-		}
-	}
-	totalH += cfg.SpaceXS * 2 // padding top/bottom
+	itemH, divH := menuItemH, menuDivH
+	totalH := cm.menuHeight()
 
 	// Real blurred shadow instead of an offset rectangle (§12 materials).
 	buf.DrawOverlayShadow(cfg.FloatingShadow(uimath.NewRect(cm.x, cm.y, cm.width, totalH), false), 60, 1)
@@ -144,7 +246,7 @@ func (cm *ContextMenu) Draw(buf *render.CommandBuffer) {
 
 	// Items
 	cy := cm.y + cfg.SpaceXS
-	for _, item := range cm.items {
+	for i, item := range cm.items {
 		if item.Divider {
 			buf.DrawOverlay(render.RectCmd{
 				Bounds:    uimath.NewRect(cm.x+cfg.SpaceSM, cy+4, cm.width-cfg.SpaceSM*2, 1),
@@ -152,6 +254,13 @@ func (cm *ContextMenu) Draw(buf *render.CommandBuffer) {
 			}, 62, 1)
 			cy += divH
 			continue
+		}
+		if i == cm.highlight && !item.Disabled {
+			buf.DrawOverlay(render.RectCmd{
+				Bounds:    uimath.NewRect(cm.x+cfg.SpaceXS, cy, cm.width-cfg.SpaceXS*2, itemH),
+				FillColor: cfg.HoverColor.WithAlpha(0.12),
+				Corners:   uimath.CornersAll(cfg.BorderRadius),
+			}, 62, 1)
 		}
 		color := cfg.TextColor
 		if item.Disabled {

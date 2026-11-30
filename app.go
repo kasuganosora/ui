@@ -544,6 +544,16 @@ func (a *App) handleEvent(evt *event.Event) {
 	case event.MouseWheel:
 		// WM_MOUSEWHEEL doesn't include cursor position — use last known
 		mx, my := a.lastMouseX, a.lastMouseY
+		// Wheel-enabled widgets register their own handler on their element.
+		// Give the widget under the pointer first chance: the legacy sidebar /
+		// content scrollers below would otherwise consume every wheel tick in
+		// HTML documents that have a <main>, so HexView / PlainTextView /
+		// VirtualGrid would never scroll in a real App.
+		if a.wheelTargetOwnsHandler(a.tree.HitTest(mx, my)) {
+			evt.GlobalX, evt.GlobalY = mx, my
+			a.handleMouse(evt)
+			break
+		}
 		handled := false
 		// Check if mouse is over sidebar
 		if a.sidebarDiv != nil {
@@ -583,6 +593,25 @@ func (a *App) handleEvent(evt *event.Event) {
 		// window would keep a stale press highlight forever.
 		a.input.Handle(evt)
 	}
+}
+
+// wheelTargetOwnsHandler reports whether the hit element or an ancestor has
+// a MouseWheel handler. Walking the parent chain matters because the pointer
+// usually lands on a child element while the handler lives on the scrollable
+// ancestor. Without this check the App cannot tell a widget that wants wheel
+// events from a plain HTML surface that relies on Content's built-in scroll.
+func (a *App) wheelTargetOwnsHandler(id core.ElementID) bool {
+	for id != core.InvalidElementID {
+		e := a.tree.Get(id)
+		if e == nil {
+			return false
+		}
+		if e.HasHandler(event.MouseWheel) {
+			return true
+		}
+		id = e.ParentID()
+	}
+	return false
 }
 
 func (a *App) handleMouse(evt *event.Event) {
@@ -904,6 +933,14 @@ func itemHeight(child widget.Widget) float32 {
 		return v.TotalHeight()
 	case *widget.List:
 		return v.TotalHeight()
+	case *widget.HexView, *widget.PlainTextView:
+		// Virtualised surfaces are viewports: sizing them by TotalHeight would
+		// push every following section off screen for a large payload. The
+		// widget scrolls its own content inside PreferredHeight.
+		if s, ok := v.(interface{ PreferredHeight() float32 }); ok {
+			return s.PreferredHeight()
+		}
+		return 200
 	case *widget.Collapse:
 		// Each panel header is 40px + expanded content (60 + 8*2 spacing)
 		h := float32(0)

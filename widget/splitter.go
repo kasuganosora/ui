@@ -15,6 +15,11 @@ const (
 	SplitterVertical
 )
 
+// splitterHitPad widens the draggable strip beyond the visible 4px bar. A
+// 4px target is below any reasonable pointer target size; the extra padding
+// is only used for hit testing, never for painting.
+const splitterHitPad float32 = 6
+
 // Splitter divides space into two resizable panels.
 type Splitter struct {
 	Base
@@ -26,6 +31,8 @@ type Splitter struct {
 	dragging  bool
 	first     Widget
 	second    Widget
+
+	onRatioChange func(float32)
 }
 
 func NewSplitter(tree *core.Tree, cfg *Config) *Splitter {
@@ -39,8 +46,27 @@ func NewSplitter(tree *core.Tree, cfg *Config) *Splitter {
 		maxRatio: 0.9,
 		barSize:  4,
 	}
-	tree.AddHandler(s.id, event.MouseDown, func(e *event.Event) { s.dragging = true })
-	tree.AddHandler(s.id, event.MouseUp, func(e *event.Event) { s.dragging = false })
+	tree.AddHandler(s.id, event.MouseDown, func(e *event.Event) {
+		// Only the bar starts a drag. Previously a click anywhere inside the
+		// splitter moved the divider on the next MouseMove, which made child
+		// controls unusable. Secondary buttons never drag either.
+		if e.Button != event.MouseButtonLeft || !s.hitsBar(e.GlobalX, e.GlobalY) {
+			return
+		}
+		s.dragging = true
+		s.tree.MarkDirty(s.id)
+	})
+	tree.AddHandler(s.id, event.MouseUp, func(e *event.Event) {
+		if e.Button != event.MouseButtonLeft {
+			return
+		}
+		if s.dragging {
+			s.dragging = false
+			s.tree.MarkDirty(s.id)
+		}
+	})
+	tree.AddHandler(s.id, event.TouchCancel, func(e *event.Event) { s.releaseDrag() })
+	tree.AddHandler(s.id, event.WindowBlur, func(e *event.Event) { s.releaseDrag() })
 	tree.AddHandler(s.id, event.MouseMove, func(e *event.Event) {
 		if s.dragging {
 			s.updateFromMouse(e.GlobalX, e.GlobalY)
@@ -49,21 +75,202 @@ func NewSplitter(tree *core.Tree, cfg *Config) *Splitter {
 	return s
 }
 
-func (s *Splitter) SetDirection(d SplitterDirection) { s.direction = d }
-func (s *Splitter) Ratio() float32                   { return s.ratio }
-func (s *Splitter) SetRatio(r float32)               { s.ratio = clampF(r, s.minRatio, s.maxRatio) }
-func (s *Splitter) SetMinRatio(r float32)            { s.minRatio = r }
-func (s *Splitter) SetMaxRatio(r float32)            { s.maxRatio = r }
-func (s *Splitter) SetFirst(w Widget)                { s.first = w }
-func (s *Splitter) SetSecond(w Widget)               { s.second = w }
+func (s *Splitter) releaseDrag() {
+	if !s.dragging {
+		return
+	}
+	s.dragging = false
+	s.tree.MarkDirty(s.id)
+}
+
+// OnRatioChange registers a callback fired whenever the divider actually
+// moves — both during a drag and on programmatic SetRatio. Hosts use it to
+// re-layout the two panels; Splitter deliberately does not own their layout.
+func (s *Splitter) OnRatioChange(fn func(float32)) { s.onRatioChange = fn }
+
+func (s *Splitter) SetDirection(d SplitterDirection) {
+	if s.direction == d {
+		return
+	}
+	s.direction = d
+	s.tree.MarkDirty(s.id)
+}
+func (s *Splitter) Direction() SplitterDirection { return s.direction }
+func (s *Splitter) Ratio() float32               { return s.ratio }
+func (s *Splitter) Dragging() bool               { return s.dragging }
+
+// SetRatio moves the divider programmatically and notifies the host.
+func (s *Splitter) SetRatio(r float32) { s.setRatio(clampF(r, s.minRatio, s.maxRatio)) }
+
+func (s *Splitter) setRatio(r float32) {
+	r = clampF(r, s.minRatio, s.maxRatio)
+	if r == s.ratio {
+		return
+	}
+	s.ratio = r
+	s.tree.MarkDirty(s.id)
+	if s.onRatioChange != nil {
+		s.onRatioChange(r)
+	}
+}
+
+func (s *Splitter) SetMinRatio(r float32) {
+	// Reject an inverted interval: Ratio() must always lie in [min,max].
+	// Letting min win silently produced a ratio above maxRatio.
+	if r > s.maxRatio {
+		r = s.maxRatio
+	}
+	s.minRatio = r
+	s.setRatio(s.ratio)
+}
+
+func (s *Splitter) SetMaxRatio(r float32) {
+	if r < s.minRatio {
+		r = s.minRatio
+	}
+	s.maxRatio = r
+	s.setRatio(s.ratio)
+}
+
+// SetFirst / SetSecond also attach the widget to the tree. Previously the
+// fields were only used by Draw, so the children were absent from hit testing
+// and from any layout pass.
+func (s *Splitter) SetFirst(w Widget) {
+	if s.first == w {
+		return
+	}
+	// The panel may be unset on the very first call; RemoveChild dereferences
+	// its argument, so only detach a panel that actually exists.
+	if s.first != nil {
+		s.Base.RemoveChild(s.first)
+	}
+	s.first = w
+	s.attach(w)
+	s.tree.MarkDirty(s.id)
+}
+
+func (s *Splitter) SetSecond(w Widget) {
+	if s.second == w {
+		return
+	}
+	if s.second != nil {
+		s.Base.RemoveChild(s.second)
+	}
+	s.second = w
+	s.attach(w)
+	s.tree.MarkDirty(s.id)
+}
+
+func (s *Splitter) First() Widget  { return s.first }
+func (s *Splitter) Second() Widget { return s.second }
+
+func (s *Splitter) attach(w Widget) {
+	if w == nil {
+		return
+	}
+	for _, c := range s.Base.children {
+		if c.ElementID() == w.ElementID() {
+			return
+		}
+	}
+	s.Base.AppendChild(w)
+}
+
+// barPosition returns the center of the divider along the split axis.
+func (s *Splitter) barPosition() float32 {
+	b := s.Bounds()
+	if s.direction == SplitterHorizontal {
+		return b.X + b.Width*s.ratio
+	}
+	return b.Y + b.Height*s.ratio
+}
+
+func (s *Splitter) hitsBar(mx, my float32) bool {
+	b := s.Bounds()
+	if b.IsEmpty() {
+		return false
+	}
+	pos := s.barPosition()
+	half := s.barSize/2 + splitterHitPad
+	if s.direction == SplitterHorizontal {
+		return mx >= pos-half && mx <= pos+half && my >= b.Y && my <= b.Y+b.Height
+	}
+	return my >= pos-half && my <= pos+half && mx >= b.X && mx <= b.X+b.Width
+}
+
+// ChildBounds returns the two panel rectangles for the current ratio. Hosts
+// that lay out absolutely can set these on the child widgets directly.
+func (s *Splitter) ChildBounds() (uimath.Rect, uimath.Rect) {
+	b := s.Bounds()
+	if s.direction == SplitterHorizontal {
+		x := b.X + b.Width*s.ratio
+		return uimath.NewRect(b.X, b.Y, x-b.X, b.Height),
+			uimath.NewRect(x, b.Y, b.X+b.Width-x, b.Height)
+	}
+	y := b.Y + b.Height*s.ratio
+	return uimath.NewRect(b.X, b.Y, b.Width, y-b.Y),
+		uimath.NewRect(b.X, y, b.Width, b.Y+b.Height-y)
+}
+
+// ApplyChildBounds writes the two panel rectangles into the tree layout. It is
+// opt-in: CSS/HTML documents own their own layout and must not be overridden
+// on every frame.
+func (s *Splitter) ApplyChildBounds() {
+	a, b := s.ChildBounds()
+	for i, w := range s.panels() {
+		if w == nil {
+			continue
+		}
+		r := a
+		if i == 1 {
+			r = b
+		}
+		s.tree.SetLayout(w.ElementID(), core.LayoutResult{Bounds: r})
+	}
+	s.tree.MarkDirty(s.id)
+}
+
+// panels prefers the explicitly assigned widgets and falls back to the first
+// two appended children, which is how HTML <splitter> wires its content.
+func (s *Splitter) panels() [2]Widget {
+	var out [2]Widget
+	out[0], out[1] = s.first, s.second
+	k := 0
+	if out[0] != nil {
+		k++
+	}
+	if out[1] != nil {
+		k++
+	}
+	for _, c := range s.Base.children {
+		if k >= 2 {
+			break
+		}
+		if c == out[0] || c == out[1] {
+			continue
+		}
+		out[k] = c
+		k++
+	}
+	return out
+}
 
 func (s *Splitter) updateFromMouse(mx, my float32) {
 	bounds := s.Bounds()
-	if s.direction == SplitterHorizontal {
-		s.ratio = clampF((mx-bounds.X)/bounds.Width, s.minRatio, s.maxRatio)
-	} else {
-		s.ratio = clampF((my-bounds.Y)/bounds.Height, s.minRatio, s.maxRatio)
+	if bounds.IsEmpty() {
+		return
 	}
+	if s.direction == SplitterHorizontal {
+		if bounds.Width <= 0 {
+			return
+		}
+		s.setRatio((mx - bounds.X) / bounds.Width)
+		return
+	}
+	if bounds.Height <= 0 {
+		return
+	}
+	s.setRatio((my - bounds.Y) / bounds.Height)
 }
 
 func (s *Splitter) Draw(buf *render.CommandBuffer) {
@@ -91,15 +298,15 @@ func (s *Splitter) Draw(buf *render.CommandBuffer) {
 		}, 1, 1)
 	}
 
-	if s.first != nil {
-		s.first.Draw(buf)
-	}
-	if s.second != nil {
-		s.second.Draw(buf)
-	}
+	// Draw every attached child once. Drawing only s.first/s.second meant an
+	// HTML <splitter> (which uses AppendChild) rendered nothing but the bar.
+	s.DrawChildren(buf)
 }
 
 func clampF(v, min, max float32) float32 {
+	if max < min {
+		max = min
+	}
 	if v < min {
 		return min
 	}

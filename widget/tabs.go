@@ -143,8 +143,16 @@ func NewTabs(tree *core.Tree, list []TabPanel, cfg *Config) *Tabs {
 // Value returns the active tab value.
 func (t *Tabs) Value() string { return t.value }
 
-// SetValue sets the active tab value.
-func (t *Tabs) SetValue(v string) { t.value = v }
+// SetValue sets the active tab value. Hosts that drive tabs from outside
+// (keyboard shortcuts, restored state) need the repaint, so mark dirty here
+// rather than only in the click handler.
+func (t *Tabs) SetValue(v string) {
+	if t.value == v {
+		return
+	}
+	t.value = v
+	t.tree.MarkDirty(t.id)
+}
 
 // List returns the tab panels.
 func (t *Tabs) List() []TabPanel { return t.list }

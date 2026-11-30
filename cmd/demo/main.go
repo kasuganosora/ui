@@ -34,6 +34,8 @@ var nav = []struct{ value, section string }{
 	{"avatar", "sec-avatar"},
 	{"progress", "sec-progress"},
 	{"table", "sec-table"},
+	{"hexview", "sec-hexview"},
+	{"plaintextview", "sec-plaintextview"},
 	{"list", "sec-list"},
 	{"card", "sec-card"},
 	{"statistic", "sec-statistic"},
@@ -415,6 +417,35 @@ func setupDemoWidgets(doc *ui.Document, tree *core.Tree, cfg *widget.Config) {
 		c.AppendChild(t)
 	}
 
+	// --- HexView ---
+	if c := get("demo-hexview"); c != nil {
+		hv := widget.NewHexView(tree, cfg)
+		sample := make([]byte, 0, 256)
+		sample = append(sample, []byte("GoUI HexView demo: offset / hex / ASCII.\n")...)
+		for i := 0; i < 256-len(sample); i++ {
+			sample = append(sample, byte(i*7+3))
+		}
+		hv.SetData(sample)
+		hv.SetEditable(true)
+		hv.SetSelection(0, 3)
+		hv.OnDataChange(func(b []byte) {
+			fmt.Printf("[HexView] %d bytes edited\n", len(b))
+		})
+		c.AppendChild(hv)
+	}
+
+	// --- PlainTextView ---
+	if c := get("demo-plaintextview"); c != nil {
+		pv := widget.NewPlainTextView(tree, cfg)
+		var sb strings.Builder
+		sb.WriteString("HTTP/1.1 200 OK\nContent-Type: application/json\nX-Trace: demo-payload\n\n")
+		for i := 1; i <= 80; i++ {
+			fmt.Fprintf(&sb, "%03d  {\"id\":%d,\"name\":\"item-%02d\",\"active\":true}\n", i, i, i)
+		}
+		pv.SetText(sb.String())
+		c.AppendChild(pv)
+	}
+
 	// --- Tabs ---
 	if c := get("demo-tabs"); c != nil {
 		mk := func(text string) *widget.Div {
@@ -615,6 +646,8 @@ const demoHTML = `
 				<list-item value="avatar" group="数据展示">Avatar 头像</list-item>
 				<list-item value="progress" group="数据展示">Progress 进度</list-item>
 				<list-item value="table" group="数据展示">Table 表格</list-item>
+				<list-item value="hexview" group="数据展示">HexView 十六进制</list-item>
+				<list-item value="plaintextview" group="数据展示">PlainTextView 长文本</list-item>
 				<list-item value="list" group="数据展示">List 列表</list-item>
 				<list-item value="card" group="数据展示">Card 卡片</list-item>
 				<list-item value="statistic" group="数据展示">Statistic 统计</list-item>
@@ -840,6 +873,23 @@ const demoHTML = `
 				<h2 class="section-title">Table 表格</h2>
 				<span class="section-desc">展示行列数据。</span>
 				<div class="demo-card"><div id="demo-table"></div></div>
+			</div>
+
+			<!-- ===== HexView ===== -->
+			<div id="sec-hexview">
+				<h2 class="section-title">HexView 十六进制视图</h2>
+				<span class="section-desc">偏移 / 十六进制 / ASCII 三栏，支持点击选字节、键盘改写、撤销与剪贴板。</span>
+				<div class="demo-card">
+					<span class="demo-label">可编辑：点击字节后输入 0-9 / A-F，Ctrl+Z 撤销，Ctrl+C / Ctrl+V 复制粘贴</span>
+					<div id="demo-hexview"></div>
+				</div>
+			</div>
+
+			<!-- ===== PlainTextView ===== -->
+			<div id="sec-plaintextview">
+				<h2 class="section-title">PlainTextView 长文本视图</h2>
+				<span class="section-desc">只读、逐行原样展示、带行号，只绘制可见行，支持滚轮与横向滚动。</span>
+				<div class="demo-card"><div id="demo-plaintextview"></div></div>
 			</div>
 
 			<!-- ===== List ===== -->
