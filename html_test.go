@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/kasuganosora/ui/core"
@@ -1385,4 +1386,192 @@ func TestAutoLayoutSpaceHonorsExplicitChildWidth(t *testing.T) {
 	if got := implicit.Bounds().Width; got > 120 {
 		t.Errorf("implicit child should keep the shared cap: got %.1f", got)
 	}
+}
+
+// --- Declarative <hexview> / <plaintextview> tags -------------------------
+
+func TestLoadHTMLHexViewTag(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<hexview id="hv" class="dump" data="48 65 6C 6C 6F" bytes-per-row="8" editable ascii="false"></hexview>`, "")
+	hv, ok := doc.QueryByID("hv").(*widget.HexView)
+	if !ok {
+		t.Fatalf("QueryByID(hv) = %T, want *widget.HexView (unknown tags degrade to Div)", doc.QueryByID("hv"))
+	}
+	if got := string(hv.Data()); got != "Hello" {
+		t.Errorf("data = %q, want %q", got, "Hello")
+	}
+	if got := hv.BytesPerRow(); got != 8 {
+		t.Errorf("bytes-per-row = %d, want 8", got)
+	}
+	if !hv.Editable() {
+		t.Error("bare editable attribute should enable byte editing")
+	}
+	if hv.ShowASCII() {
+		t.Error("ascii=false should hide the ASCII column")
+	}
+	if n := len(doc.QueryByTag("hexview")); n != 1 {
+		t.Errorf("QueryByTag(hexview) = %d, want 1", n)
+	}
+	if n := len(doc.QueryByClass("dump")); n != 1 {
+		t.Errorf("QueryByClass(dump) = %d, want 1", n)
+	}
+}
+
+func TestLoadHTMLHexViewLiteralAndHexForms(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<hexview id="literal">Hello</hexview><hexview id="prefixed" data="0x48,0x69-20"/>`+
+			`<hexview id="fixed" data="41 42" editable="false" bytes-per-row="32"/>`, "")
+
+	lit := doc.QueryByID("literal").(*widget.HexView)
+	if got := string(lit.Data()); got != "Hello" {
+		t.Errorf("literal data = %q, want Hello", got)
+	}
+	pre := doc.QueryByID("prefixed").(*widget.HexView)
+	if got := string(pre.Data()); got != "Hi " {
+		t.Errorf("prefixed/separated data = %q, want %q", got, "Hi ")
+	}
+	fixed := doc.QueryByID("fixed").(*widget.HexView)
+	if fixed.Editable() {
+		t.Error("editable=false must keep the widget read-only")
+	}
+	if got := fixed.BytesPerRow(); got != 32 {
+		t.Errorf("bytes-per-row = %d, want 32", got)
+	}
+}
+
+func TestLoadHTMLPlainTextViewTag(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		"<plaintextview id=\"pv\" line-numbers=\"false\" case-sensitive=\"true\">first\nsecond</plaintextview>"+
+			`<plaintextview id="selfclose" text="only text"/>`, "")
+
+	pv, ok := doc.QueryByID("pv").(*widget.PlainTextView)
+	if !ok {
+		t.Fatalf("QueryByID(pv) = %T, want *widget.PlainTextView", doc.QueryByID("pv"))
+	}
+	if got := pv.Lines(); len(got) != 2 || got[0] != "first" || got[1] != "second" {
+		t.Errorf("lines = %#v, want [first second]", got)
+	}
+	if pv.ShowLineNumbers() {
+		t.Error("line-numbers=false should hide the gutter")
+	}
+	if !pv.CaseSensitive() {
+		t.Error("case-sensitive=true should disable case folding in Find")
+	}
+	sc, ok := doc.QueryByID("selfclose").(*widget.PlainTextView)
+	if !ok {
+		t.Fatalf("self-closing tag degraded to %T", doc.QueryByID("selfclose"))
+	}
+	if got := sc.Text(); got != "only text" {
+		t.Errorf("text attribute = %q, want %q", got, "only text")
+	}
+}
+
+// applyCSS runs on every parsed element. Without a viewport-specific guard it
+// replaces the constructor style with layout.DefaultStyle() and silently drops
+// PreferredHeight / overflow:scroll, which breaks both AutoLayout and CSSLayout.
+func TestViewportTagsKeepCSSLayoutHints(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg, `<style>.dump { color: #333; }</style>`+
+		`<hexview id="hv" class="dump"/><plaintextview id="pv" class="dump"/>`+
+		`<hexview id="styled" style="height:240px; overflow:hidden"/>`, "")
+
+	hv := doc.QueryByID("hv").(*widget.HexView)
+	if got, want := hv.Style().Height, layout.Px(hv.PreferredHeight()); got != want {
+		t.Errorf("hexview height = %+v, want intrinsic %+v", got, want)
+	}
+	if got := hv.Style().Overflow; got != layout.OverflowScroll {
+		t.Errorf("hexview overflow = %v, want scroll", got)
+	}
+	if got := hv.Style().WhiteSpace; got != layout.WhiteSpacePre {
+		t.Errorf("hexview white-space = %v, want pre", got)
+	}
+
+	pv := doc.QueryByID("pv").(*widget.PlainTextView)
+	if got, want := pv.Style().Height, layout.Px(pv.PreferredHeight()); got != want {
+		t.Errorf("plaintextview height = %+v, want intrinsic %+v", got, want)
+	}
+	if got := pv.Style().Overflow; got != layout.OverflowScroll {
+		t.Errorf("plaintextview overflow = %v, want scroll", got)
+	}
+
+	styled := doc.QueryByID("styled").(*widget.HexView)
+	if got := styled.Style().Height.Amount; got != 240 {
+		t.Errorf("explicit CSS height ignored: got %v, want 240", got)
+	}
+	if got := styled.Style().Overflow; got != layout.OverflowHidden {
+		t.Errorf("explicit CSS overflow ignored: got %v, want hidden", got)
+	}
+}
+
+func TestCSSLayoutViewportDoesNotGrowWithPayload(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<div style="display:flex; flex-direction:column; width:600px; height:900px">`+
+			`<hexview id="hv"/><plaintextview id="pv"/></div>`, "")
+
+	hv := doc.QueryByID("hv").(*widget.HexView)
+	pv := doc.QueryByID("pv").(*widget.PlainTextView)
+	// A large capture must not stretch the viewport: both widgets scroll their
+	// own content inside the intrinsic height hint.
+	hv.SetData(make([]byte, 4096))
+	lines := make([]string, 500)
+	for i := range lines {
+		lines[i] = "line"
+	}
+	pv.SetText(strings.Join(lines, "\n"))
+
+	CSSLayout(tree, doc.Root, 600, 900, cfg)
+
+	if got, want := hv.Bounds().Height, hv.PreferredHeight(); diff(got, want) > 1 {
+		t.Errorf("hexview computed height %.1f, want intrinsic %.1f", got, want)
+	}
+	if got, want := pv.Bounds().Height, pv.PreferredHeight(); diff(got, want) > 1 {
+		t.Errorf("plaintextview computed height %.1f, want intrinsic %.1f", got, want)
+	}
+	if hv.Bounds().Width <= 0 || pv.Bounds().Width <= 0 {
+		t.Errorf("viewports collapsed: hex %+v text %+v", hv.Bounds(), pv.Bounds())
+	}
+	if pv.Bounds().Y < hv.Bounds().Y+hv.Bounds().Height-1 {
+		t.Errorf("viewports are not stacked: hex %+v text %+v", hv.Bounds(), pv.Bounds())
+	}
+}
+
+func TestAutoLayoutViewportUsesIntrinsicHeight(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<div id="card"><hexview id="hv"/><plaintextview id="pv"/></div>`, "")
+	card := doc.QueryByID("card").(*widget.Div)
+	hv := doc.QueryByID("hv").(*widget.HexView)
+	pv := doc.QueryByID("pv").(*widget.PlainTextView)
+	hv.SetData(make([]byte, 4096))
+	lines := make([]string, 500)
+	for i := range lines {
+		lines[i] = "line"
+	}
+	pv.SetText(strings.Join(lines, "\n"))
+
+	// layoutSection is the AutoLayout path for a demo card / inspector card.
+	layoutSection(tree, card, 0, 0, 600, 900)
+	if got, want := hv.Bounds().Height, hv.PreferredHeight(); diff(got, want) > 1 {
+		t.Errorf("hexview AutoLayout height %.1f, want intrinsic %.1f", got, want)
+	}
+	if got, want := pv.Bounds().Height, pv.PreferredHeight(); diff(got, want) > 1 {
+		t.Errorf("plaintextview AutoLayout height %.1f, want intrinsic %.1f", got, want)
+	}
+}
+
+func diff(a, b float32) float32 {
+	if a > b {
+		return a - b
+	}
+	return b - a
 }

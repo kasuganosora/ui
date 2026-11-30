@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -558,7 +559,11 @@ func (p *htmlParser) parseElement(parent containerWidget, ancestors []css.Elemen
 		return
 	}
 
-	if selfClose {
+	// Void elements are done. Virtualised viewport tags are the exception:
+	// they accept both <hexview .../> and <hexview>...</hexview>, and the main
+	// switch below owns their attribute handling, so they must not be dropped
+	// by the generic self-closing early return.
+	if selfClose && !isViewportTag(tag) {
 		return
 	}
 
@@ -675,6 +680,59 @@ func (p *htmlParser) parseElement(parent containerWidget, ancestors []css.Elemen
 		}
 		p.registerWidgetWithAttrs(ta, tag, id, classes, inlineStyle, ancestors, attrs)
 		parent.AppendChild(ta)
+
+	case "hexview":
+		// A virtualised hex viewport. `data` is a whitespace-tolerant hex dump;
+		// the element's text content (or `text`) is taken as literal bytes.
+		// Both forms keep the widget usable without extra Go glue code.
+		var literal string
+		if !selfClose {
+			literal = p.readTextContent(tag)
+		}
+		hv := widget.NewHexView(p.tree, p.cfg)
+		switch {
+		case attrs["data"] != "":
+			hv.SetData(parseHexBytes(attrs["data"]))
+		case attrs["text"] != "":
+			hv.SetData([]byte(attrs["text"]))
+		case literal != "":
+			hv.SetData([]byte(literal))
+		}
+		if v, ok := attrs["bytes-per-row"]; ok {
+			if n, err := strconv.Atoi(v); err == nil {
+				hv.SetBytesPerRow(n)
+			}
+		}
+		if v, ok := attrs["editable"]; ok {
+			hv.SetEditable(htmlBoolAttr(v))
+		}
+		if v, ok := attrs["ascii"]; ok {
+			hv.SetShowASCII(htmlBoolAttr(v))
+		}
+		p.registerWidgetWithAttrs(hv, tag, id, classes, inlineStyle, ancestors, attrs)
+		parent.AppendChild(hv)
+
+	case "plaintextview":
+		// Read-only, virtualised, line-preserving text surface. Unlike
+		// <textarea>, this is not an input and never reflows the payload.
+		var literal string
+		if !selfClose {
+			literal = p.readTextContent(tag)
+		}
+		pv := widget.NewPlainTextView(p.tree, p.cfg)
+		if v := attrs["text"]; v != "" {
+			pv.SetText(v)
+		} else if literal != "" {
+			pv.SetText(literal)
+		}
+		if v, ok := attrs["line-numbers"]; ok {
+			pv.SetShowLineNumbers(htmlBoolAttr(v))
+		}
+		if v, ok := attrs["case-sensitive"]; ok {
+			pv.SetCaseSensitive(htmlBoolAttr(v))
+		}
+		p.registerWidgetWithAttrs(pv, tag, id, classes, inlineStyle, ancestors, attrs)
+		parent.AppendChild(pv)
 
 	// --- Layout semantic tags ---
 	case "layout":
@@ -1742,6 +1800,28 @@ func (p *htmlParser) applyCSS() {
 			if !hasPadding {
 				newStyle.Padding = existing.Padding
 			}
+		case *widget.HexView, *widget.PlainTextView:
+			// These are virtualised viewports, not growing containers. Their
+			// constructors set an intrinsic height (PreferredHeight) and
+			// overflow:scroll so a multi-megabyte payload neither stretches
+			// the page nor loses its scrollable surface. Keep those hints
+			// unless the stylesheet explicitly overrides each property.
+			existing := info.widget.Style()
+			if !hasCSSDecl(computed.Raw, "height") {
+				newStyle.Height = existing.Height
+			}
+			// Only "overflow" is resolved by css.buildComputedStyle today;
+			// checking overflow-x/y here would suppress the hint without
+			// actually applying the author's value.
+			if !hasCSSDecl(computed.Raw, "overflow") {
+				newStyle.Overflow = existing.Overflow
+			}
+			if !hasCSSDecl(computed.Raw, "white-space") {
+				newStyle.WhiteSpace = existing.WhiteSpace
+			}
+			if !hasCSSDecl(computed.Raw, "display") {
+				newStyle.Display = existing.Display
+			}
 		}
 		info.widget.SetStyle(newStyle)
 
@@ -2228,4 +2308,65 @@ func parsePx(val string) (float32, error) {
 	val = strings.TrimSpace(val)
 	f, err := strconv.ParseFloat(val, 32)
 	return float32(f), err
+}
+
+// isViewportTag marks the virtualised, non-container widgets that accept both
+// self-closing and content-bearing HTML forms.
+func isViewportTag(tag string) bool {
+	return tag == "hexview" || tag == "plaintextview"
+}
+
+// htmlBoolAttr interprets an HTML boolean attribute. A bare attribute is
+// stored by readAttributes as its own name (e.g. editable="editable"), so
+// only the usual false spellings count as false; everything else is true.
+func htmlBoolAttr(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "false", "0", "no", "off", "none":
+		return false
+	default:
+		return true
+	}
+}
+
+// parseHexBytes decodes a whitespace/separator tolerant hex dump such as
+// "48 65 6C", "0x48,0x65" or "48-65" into bytes. Non-hex noise is skipped
+// rather than aborting the element, matching HTML's forgiving authoring model.
+func parseHexBytes(s string) []byte {
+	var b strings.Builder
+	s = strings.ToLower(s)
+	for i := 0; i < len(s); {
+		ch := s[i]
+		switch {
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' || ch == '-' || ch == ':':
+			i++
+		case ch == '0' && i+1 < len(s) && s[i+1] == 'x':
+			i += 2
+		case (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'):
+			b.WriteByte(ch)
+			i++
+		default:
+			i++
+		}
+	}
+	raw := b.String()
+	if len(raw)%2 != 0 {
+		raw = raw[:len(raw)-1]
+	}
+	out, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// hasCSSDecl reports whether any of the named CSS declarations were supplied
+// by the stylesheet or the inline style. Property names are normalised to
+// lower case by the CSS parser.
+func hasCSSDecl(raw map[string]string, names ...string) bool {
+	for _, name := range names {
+		if _, ok := raw[name]; ok {
+			return true
+		}
+	}
+	return false
 }
