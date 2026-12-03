@@ -17,6 +17,23 @@ import (
 // sit above their own highlight or the highlight hides them.
 const hexTextZ int32 = 3
 
+// maxHexHistory bounds both undo and redo stacks. Each entry is a full copy of
+// the buffer, so an unbounded history on a multi-megabyte capture would be a
+// memory leak rather than a convenience.
+const maxHexHistory = 32
+
+// hexSnapshot is the complete editable state before one undoable edit. Data
+// alone is not enough: restoring bytes while leaving the caret on a different
+// byte (or halfway through a nibble) makes the next keystroke land somewhere
+// the user did not intend.
+type hexSnapshot struct {
+	data   []byte
+	cursor int
+	nibble int
+	anchor int
+	zone   hexZone
+}
+
 // hexZone selects which half of the row receives keyboard input. Clicking a
 // hex cell or an ASCII cell switches the zone; Tab is owned by the focus
 // router, so it cannot be used for this.
@@ -55,7 +72,13 @@ type HexView struct {
 	hover   int
 	focused bool // mirrored from Focus/Blur; Element().IsFocused() needs a tree
 
-	undo [][]byte
+	undo []hexSnapshot
+	redo []hexSnapshot
+
+	// openNibbleByte is the byte whose high nibble was just written. The
+	// matching low nibble completes the same byte edit and must reuse that
+	// undo entry instead of creating a half-byte step. -1 means no open edit.
+	openNibbleByte int
 
 	// Byte-sequence search state. Hits are start offsets into data; the
 	// current hit is additionally selected so a host can edit it directly.
@@ -86,12 +109,13 @@ func NewHexView(tree *core.Tree, cfg *Config) *HexView {
 		// The divider lives at headerH-1. Reserve the full glyph box plus a
 		// gap, otherwise the 1px rule cuts straight through the column labels
 		// (visible in real Metal frames at 2x DPI).
-		headerH:   rowH + cfg.SpaceSM + 4,
-		pad:       cfg.SpaceSM,
-		showASCII: true,
-		anchor:    -1,
-		hover:     -1,
-		findIndex: -1,
+		headerH:        rowH + cfg.SpaceSM + 4,
+		pad:            cfg.SpaceSM,
+		showASCII:      true,
+		anchor:         -1,
+		hover:          -1,
+		findIndex:      -1,
+		openNibbleByte: -1,
 	}
 
 	// CSSLayout/AutoLayout need a height hint that is independent of the data
@@ -169,10 +193,14 @@ func NewHexView(tree *core.Tree, cfg *Config) *HexView {
 // --- public API -----------------------------------------------------------
 
 // SetData replaces the buffer. The slice is copied so a proxy goroutine can
-// keep writing to its own buffer without racing the GUI thread.
+// keep writing to its own buffer without racing the GUI thread. This is a
+// host-driven document replacement, not a user edit, so it clears both the
+// undo and redo history.
 func (h *HexView) SetData(b []byte) {
 	h.data = append([]byte(nil), b...)
 	h.undo = nil
+	h.redo = nil
+	h.openNibbleByte = -1
 	h.scrollY = 0
 	h.edge.Reset()
 	h.anchor = -1
@@ -214,8 +242,9 @@ func (h *HexView) SetBytesPerRow(n int) {
 	}
 }
 
-// OnDataChange fires after every byte edit, paste or undo with a detached
-// snapshot. It is not fired by SetData (that is a host-driven replace).
+// OnDataChange fires after every byte edit, paste, undo or redo with a
+// detached snapshot. It is not fired by SetData (that is a host-driven
+// replace, and it clears the edit history).
 func (h *HexView) OnDataChange(fn func([]byte)) { h.onDataChange = fn }
 
 // OnSelectionChange fires with the inclusive selected byte range, or (-1, -1)
@@ -248,6 +277,7 @@ func (h *HexView) SetSelection(start, end int) {
 		h.anchor = clampInt(start, 0, len(h.data)-1)
 		h.cursor = clampInt(end, 0, len(h.data)-1)
 	}
+	h.openNibbleByte = -1
 	h.reveal()
 	h.tree.MarkDirty(h.id)
 	h.emitSelection()
@@ -258,6 +288,7 @@ func (h *HexView) SetCursor(idx int) {
 	h.cursor = clampInt(idx, 0, maxInt(0, len(h.data)-1))
 	h.nibble = 0
 	h.anchor = -1
+	h.openNibbleByte = -1
 	h.reveal()
 	h.tree.MarkDirty(h.id)
 	h.emitSelection()
@@ -410,19 +441,76 @@ func (h *HexView) TotalHeight() float32 { return float32(h.rowCount()) * h.rowH 
 // TotalHeight here would push a 4096-byte capture thousands of pixels down.
 func (h *HexView) PreferredHeight() float32 { return h.headerH + h.rowH*12 + h.pad*2 }
 
-// Undo restores the buffer before the last edit.
+// --- undo / redo ----------------------------------------------------------
+
+// CanUndo reports whether Undo has a step to restore.
+func (h *HexView) CanUndo() bool { return len(h.undo) > 0 }
+
+// CanRedo reports whether Redo has a step to restore.
+func (h *HexView) CanRedo() bool { return len(h.redo) > 0 }
+
+// UndoDepth and RedoDepth expose the bounded history size for hosts that show
+// a menu item enabled/disabled state.
+func (h *HexView) UndoDepth() int { return len(h.undo) }
+func (h *HexView) RedoDepth() int { return len(h.redo) }
+
+// Undo restores the state before the last edit. Two hex nibble keystrokes on
+// the same byte form one step, so a single Undo restores the whole byte.
 func (h *HexView) Undo() bool {
 	if len(h.undo) == 0 {
 		return false
 	}
-	h.data = h.undo[len(h.undo)-1]
+	prev := h.undo[len(h.undo)-1]
 	h.undo = h.undo[:len(h.undo)-1]
+	h.redo = append(h.redo, h.snapshot())
+	if len(h.redo) > maxHexHistory {
+		h.redo = h.redo[len(h.redo)-maxHexHistory:]
+	}
+	h.restore(prev)
+	return true
+}
+
+// Redo re-applies the most recently undone edit. Any new edit clears the redo
+// stack, matching the standard linear history model.
+func (h *HexView) Redo() bool {
+	if len(h.redo) == 0 {
+		return false
+	}
+	next := h.redo[len(h.redo)-1]
+	h.redo = h.redo[:len(h.redo)-1]
+	h.undo = append(h.undo, h.snapshot())
+	if len(h.undo) > maxHexHistory {
+		h.undo = h.undo[len(h.undo)-maxHexHistory:]
+	}
+	h.restore(next)
+	return true
+}
+
+func (h *HexView) snapshot() hexSnapshot {
+	return hexSnapshot{
+		data:   append([]byte(nil), h.data...),
+		cursor: h.cursor,
+		nibble: h.nibble,
+		anchor: h.anchor,
+		zone:   h.zone,
+	}
+}
+
+func (h *HexView) restore(s hexSnapshot) {
+	h.data = append([]byte(nil), s.data...)
+	h.cursor = s.cursor
+	h.nibble = s.nibble
+	h.anchor = s.anchor
+	h.zone = s.zone
+	if h.nibble < 0 || h.nibble > 1 || h.zone == zoneASCII {
+		h.nibble = 0
+	}
+	h.openNibbleByte = -1
 	h.clampCursor()
 	h.reveal()
 	h.tree.MarkDirty(h.id)
 	h.emitData()
 	h.emitSelection()
-	return true
 }
 
 // --- editing --------------------------------------------------------------
@@ -433,13 +521,20 @@ func (h *HexView) handleKeyDown(e *event.Event) bool {
 	if ctrl {
 		switch e.Key {
 		case event.KeyZ:
+			if shift {
+				return h.Redo()
+			}
 			return h.Undo()
+		case event.KeyY:
+			// Windows/Linux convention; macOS uses Cmd+Shift+Z above.
+			return h.Redo()
 		case event.KeyA:
 			if len(h.data) == 0 {
 				return false
 			}
 			h.anchor = 0
 			h.cursor = len(h.data) - 1
+			h.openNibbleByte = -1
 			h.emitSelection()
 			return true
 		case event.KeyC:
@@ -487,12 +582,23 @@ func (h *HexView) writeHexNibble(n byte) {
 	if !h.editable || len(h.data) == 0 || h.cursor >= len(h.data) {
 		return
 	}
-	h.pushUndo()
 	old := h.data[h.cursor]
 	if h.nibble == 0 {
+		// Start a byte-level transaction: the low nibble that follows will
+		// reuse this undo entry instead of adding a half-byte step.
+		h.recordUndo()
+		h.openNibbleByte = h.cursor
 		h.data[h.cursor] = (n << 4) | (old & 0x0f)
 		h.nibble = 1
 	} else {
+		if h.openNibbleByte != h.cursor {
+			// A low nibble typed after an intervening action (cursor move,
+			// undo, click) is its own edit.
+			h.recordUndo()
+		} else {
+			h.redo = nil
+		}
+		h.openNibbleByte = -1
 		h.data[h.cursor] = (old & 0xf0) | n
 		h.nibble = 0
 		h.moveCursor(1, false)
@@ -511,7 +617,7 @@ func (h *HexView) writeASCII(ch rune) bool {
 	if ch < 0x20 || ch > 0x7e {
 		return false
 	}
-	h.pushUndo()
+	h.recordUndo()
 	h.data[h.cursor] = byte(ch)
 	h.anchor = -1
 	h.moveCursor(1, false)
@@ -521,11 +627,16 @@ func (h *HexView) writeASCII(ch rune) bool {
 	return true
 }
 
-func (h *HexView) pushUndo() {
-	h.undo = append(h.undo, append([]byte(nil), h.data...))
-	if len(h.undo) > 32 {
-		h.undo = h.undo[len(h.undo)-32:]
+// recordUndo captures the state before a mutation and invalidates the redo
+// branch. It also closes any open nibble transaction; the one caller that
+// wants to keep it open re-arms openNibbleByte immediately afterwards.
+func (h *HexView) recordUndo() {
+	h.undo = append(h.undo, h.snapshot())
+	if len(h.undo) > maxHexHistory {
+		h.undo = h.undo[len(h.undo)-maxHexHistory:]
 	}
+	h.redo = nil
+	h.openNibbleByte = -1
 }
 
 func (h *HexView) copySelection() bool {
@@ -552,7 +663,7 @@ func (h *HexView) pasteHex() bool {
 	if !ok || len(parsed) == 0 {
 		return false
 	}
-	h.pushUndo()
+	h.recordUndo()
 	end := h.cursor + len(parsed)
 	if end > len(h.data) {
 		end = len(h.data)
@@ -626,6 +737,8 @@ func (h *HexView) setCursor(idx int, extend bool) {
 	}
 	h.cursor = idx
 	h.nibble = 0
+	// Any caret movement breaks a half-typed byte into two separate edits.
+	h.openNibbleByte = -1
 	h.reveal()
 	h.emitSelection()
 }

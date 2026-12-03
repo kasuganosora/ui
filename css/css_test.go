@@ -550,3 +550,44 @@ func TestParseInlineDeclarations(t *testing.T) {
 		t.Errorf("decl 1: %+v", decls[1])
 	}
 }
+
+// --- ApplyDeclarations ----------------------------------------------------
+
+func TestApplyDeclarationsKeepsUndeclaredBase(t *testing.T) {
+	base := layout.DefaultStyle()
+	base.Height = layout.Px(32)
+	base.Padding = layout.EdgeValues{
+		Top: layout.Px(4), Right: layout.Px(8), Bottom: layout.Px(4), Left: layout.Px(8),
+	}
+	base.Overflow = layout.OverflowScroll
+	base.WhiteSpace = layout.WhiteSpacePre
+
+	got := ApplyDeclarations(base, map[string]string{"width": "120px"})
+	if got.Height != layout.Px(32) || got.Overflow != layout.OverflowScroll || got.WhiteSpace != layout.WhiteSpacePre {
+		t.Errorf("undeclared intrinsic fields were lost: %+v", got)
+	}
+	if got.Padding != base.Padding {
+		t.Errorf("undeclared padding was lost: %+v", got.Padding)
+	}
+	if got.Width != layout.Px(120) {
+		t.Errorf("declared width = %+v, want 120px", got.Width)
+	}
+}
+
+// A shorthand and one of its longhands must not race on Go map iteration:
+// the longhand is more specific and always wins.
+func TestApplyDeclarationsLonghandWinsShorthand(t *testing.T) {
+	props := map[string]string{
+		"padding":      "10px",
+		"padding-left": "30px",
+	}
+	for i := 0; i < 50; i++ {
+		got := ApplyDeclarations(layout.DefaultStyle(), props)
+		if got.Padding.Left != layout.Px(30) {
+			t.Fatalf("iteration %d: padding-left = %+v, want 30px", i, got.Padding.Left)
+		}
+		if got.Padding.Right != layout.Px(10) {
+			t.Fatalf("iteration %d: padding-right = %+v, want 10px", i, got.Padding.Right)
+		}
+	}
+}

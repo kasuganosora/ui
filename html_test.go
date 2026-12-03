@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/kasuganosora/ui/core"
 	"github.com/kasuganosora/ui/layout"
+	"github.com/kasuganosora/ui/render"
 	"github.com/kasuganosora/ui/widget"
 )
 
@@ -1569,9 +1571,478 @@ func TestAutoLayoutViewportUsesIntrinsicHeight(t *testing.T) {
 	}
 }
 
+// AutoLayout's height estimate used to ignore CSS for every widget without a
+// dedicated case, so a declarative <descriptions style="height:96px"/> showed
+// only its title. An author-declared height must win, while constructor
+// intrinsic hints (HexView) and the 36px fallback stay unchanged.
+func TestAutoLayoutRespectsExplicitCSSHeight(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<style>#fromclass { height: 80px; }</style>`+
+			`<div id="card">`+
+			`<virtualgrid id="sized" style="height:120px"/>`+
+			`<virtualgrid id="fromclass"/>`+
+			`<virtuallist id="plain" count="60" item-height="28"/>`+
+			`<hexview id="hv" data="00 11"/>`+
+			`</div>`, "")
+	card := doc.QueryByID("card").(*widget.Div)
+	layoutSection(tree, card, 0, 0, 600, 900)
+
+	sized := doc.QueryByID("sized").(*widget.VirtualGrid)
+	fromClass := doc.QueryByID("fromclass").(*widget.VirtualGrid)
+	plain := doc.QueryByID("plain").(*widget.VirtualList)
+	hv := doc.QueryByID("hv").(*widget.HexView)
+	if got := sized.Bounds().Height; got != 120 {
+		t.Errorf("inline CSS height = %.1f, want 120", got)
+	}
+	if got := fromClass.Bounds().Height; got != 80 {
+		t.Errorf("stylesheet height = %.1f, want 80", got)
+	}
+	if got := plain.Bounds().Height; got != 36 {
+		t.Errorf("widget without a CSS height = %.1f, want the 36px fallback", got)
+	}
+	if got, want := hv.Bounds().Height, hv.PreferredHeight(); diff(got, want) > 1 {
+		t.Errorf("hexview intrinsic height %.1f, want %.1f", got, want)
+	}
+	if fromClass.Bounds().Y < sized.Bounds().Y+120 {
+		t.Error("layout did not advance past the explicit 120px element")
+	}
+	if got := sectionHeight(tree, card); got < 120+80+36 {
+		t.Errorf("section height %.1f does not account for explicit heights", got)
+	}
+}
+
+func TestParseCSSPx(t *testing.T) {
+	cases := []struct {
+		in   string
+		want float32
+		ok   bool
+	}{
+		{"120px", 120, true},
+		{" 96 ", 96, true},
+		{"50%", 0, false},
+		{"auto", 0, false},
+		{"-4px", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseCSSPx(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("parseCSSPx(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
 func diff(a, b float32) float32 {
 	if a > b {
 		return a - b
 	}
 	return b - a
+}
+
+// --- self-closing tags and parse diagnostics ------------------------------
+
+// A `<tag/>` element is an empty element, not a missing one. Historically the
+// parser returned before the main switch for every self-closing tag except
+// hexview/plaintextview, so `<button/>`, `<table/>` and even `<div/>`
+// silently vanished from the document.
+func TestLoadHTMLSelfClosingTagsCreateWidgets(t *testing.T) {
+	cases := []struct {
+		tag  string
+		want string
+	}{
+		{"input", "*widget.Input"},
+		{"button", "*widget.Button"},
+		{"textarea", "*widget.TextArea"},
+		{"select", "*widget.Select"},
+		{"table", "*widget.Table"},
+		{"tabs", "*widget.Tabs"},
+		{"splitter", "*widget.Splitter"},
+		{"plot", "*widget.Plot"},
+		{"hexview", "*widget.HexView"},
+		{"plaintextview", "*widget.PlainTextView"},
+		{"div", "*widget.Div"},
+		{"section", "*widget.Div"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tag, func(t *testing.T) {
+			tree := core.NewTree()
+			cfg := widget.DefaultConfig()
+			doc := LoadHTMLDocument(tree, cfg, `<`+tc.tag+` id="probe"/>`, "")
+			w := doc.QueryByID("probe")
+			if w == nil {
+				t.Fatalf("<%s/> was dropped from the document", tc.tag)
+			}
+			if got := fmt.Sprintf("%T", w); got != tc.want {
+				t.Errorf("<%s/> produced %s, want %s", tc.tag, got, tc.want)
+			}
+			if len(doc.Root.Children()) != 1 {
+				t.Errorf("<%s/> produced %d root children, want 1", tc.tag, len(doc.Root.Children()))
+			}
+			if warns := doc.Warnings(); len(warns) != 0 {
+				t.Errorf("known tag <%s/> produced warnings: %v", tc.tag, warns)
+			}
+		})
+	}
+}
+
+// selfClosing is parser state, so it must not leak into the following sibling
+// or swallow its body.
+func TestLoadHTMLSelfClosingDoesNotConsumeSiblingBody(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<button id="sc"/><div id="empty"/><div id="holder"><p id="body">Hello</p></div><button id="last">Go</button>`, "")
+	for _, id := range []string{"sc", "empty", "holder", "body", "last"} {
+		if doc.QueryByID(id) == nil {
+			t.Errorf("#%s is missing after a self-closing sibling", id)
+		}
+	}
+	if len(doc.Root.Children()) != 4 {
+		t.Errorf("root has %d children, want 4", len(doc.Root.Children()))
+	}
+	holder := doc.QueryByID("holder")
+	if holder == nil || len(holder.Children()) != 1 {
+		t.Error("the container after a self-closing tag lost its child")
+	}
+	if body, ok := doc.QueryByID("body").(*widget.Text); !ok {
+		t.Error("sibling <p> must still produce a Text widget")
+	} else if got := body.Text(); got != "Hello" {
+		t.Errorf("sibling text = %q, want Hello", got)
+	}
+}
+
+// A self-closing element whose case normally reads a text body must not run
+// readTextContent: without that guard the parser scans for a `</button>` that
+// never comes and swallows every following element into the button label.
+func TestLoadHTMLSelfClosingTextTagDoesNotSwallowSibling(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg, `<button id="sc"/><p id="keep">Hello</p>`, "")
+	if doc.QueryByID("sc") == nil {
+		t.Fatal("<button/> was dropped")
+	}
+	keep := doc.QueryByID("keep")
+	if keep == nil {
+		t.Fatal("<button/> swallowed the following <p>")
+	}
+	if got := keep.(*widget.Text).Text(); got != "Hello" {
+		t.Errorf("sibling text = %q, want Hello", got)
+	}
+	if len(doc.Root.Children()) != 2 {
+		t.Errorf("root has %d children, want 2", len(doc.Root.Children()))
+	}
+}
+
+func TestLoadHTMLSelfClosingViewportAttributes(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<hexview id="hv" data="48 65 6C 6C 6F" bytes-per-row="8" editable/>`+
+			`<plaintextview id="pv" text="hello"/>`, "")
+	hvWidget, pvWidget := doc.QueryByID("hv"), doc.QueryByID("pv")
+	if hvWidget == nil || pvWidget == nil {
+		t.Fatalf("self-closing viewport tags were dropped: hv=%v pv=%v", hvWidget, pvWidget)
+	}
+	hv := hvWidget.(*widget.HexView)
+	if got := string(hv.Data()); got != "Hello" {
+		t.Errorf("hexview data = %q, want Hello", got)
+	}
+	if hv.BytesPerRow() != 8 || !hv.Editable() {
+		t.Errorf("hexview attributes lost: bpr=%d editable=%v", hv.BytesPerRow(), hv.Editable())
+	}
+	pv := pvWidget.(*widget.PlainTextView)
+	if got := pv.Text(); got != "hello" {
+		t.Errorf("plaintextview text = %q, want hello", got)
+	}
+}
+
+func TestLoadHTMLUnknownTagWarnings(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<hexviwe id="typo"/><foobar/><div id="ok"></div>`, "")
+	warns := doc.Warnings()
+	if len(warns) != 2 {
+		t.Fatalf("warnings = %v, want 2 (one per unknown tag)", warns)
+	}
+	if warns[0].Tag != "hexviwe" || warns[1].Tag != "foobar" {
+		t.Errorf("warning tags = %q, %q", warns[0].Tag, warns[1].Tag)
+	}
+	if !strings.Contains(warns[0].Message, "hexviwe") {
+		t.Errorf("warning message lacks the offending tag: %q", warns[0].Message)
+	}
+	// Unknown tags still render, so a typo degrades into a visible empty box
+	// instead of an unexplained layout hole.
+	if doc.QueryByID("typo") == nil {
+		t.Error("unknown tag should fall back to a Div, not disappear")
+	}
+	if doc.QueryByID("ok") == nil {
+		t.Error("known sibling should still be parsed")
+	}
+	warns[0].Tag = "mutated"
+	if doc.Warnings()[0].Tag != "hexviwe" {
+		t.Error("Warnings() must return a copy")
+	}
+}
+
+// --- constructor style survives HTML/CSS ----------------------------------
+
+// applyCSS used to replace a widget's layout.Style wholesale with
+// layout.DefaultStyle(), zeroing every intrinsic size, padding and viewport
+// hint unless the widget happened to be on a hard-coded allowlist.
+func TestLoadHTMLPreservesIntrinsicWidgetStyle(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<select id="sel"/><switch id="sw"/><avatar id="av"/><progress id="pg"/>`+
+			`<card id="card"/><hexview id="hv"/><plaintextview id="pv"/>`, "")
+
+	checks := []struct {
+		id    string
+		field string
+		got   layout.Value
+		want  layout.Value
+	}{
+		{"sel", "height", doc.QueryByID("sel").Style().Height, layout.Px(32)},
+		{"sel", "padding-left", doc.QueryByID("sel").Style().Padding.Left, layout.Px(8)},
+		{"sw", "width", doc.QueryByID("sw").Style().Width, layout.Px(44)},
+		{"sw", "height", doc.QueryByID("sw").Style().Height, layout.Px(22)},
+		{"av", "width", doc.QueryByID("av").Style().Width, layout.Px(48)},
+		{"av", "height", doc.QueryByID("av").Style().Height, layout.Px(48)},
+		{"pg", "height", doc.QueryByID("pg").Style().Height, layout.Px(8)},
+		{"card", "padding-top", doc.QueryByID("card").Style().Padding.Top, layout.Px(24)},
+		{"card", "padding-left", doc.QueryByID("card").Style().Padding.Left, layout.Px(24)},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("#%s %s = %+v, want %+v", c.id, c.field, c.got, c.want)
+		}
+	}
+	for _, id := range []string{"hv", "pv"} {
+		s := doc.QueryByID(id).Style()
+		if s.Overflow != layout.OverflowScroll {
+			t.Errorf("#%s overflow = %v, want scroll viewport", id, s.Overflow)
+		}
+		if s.WhiteSpace != layout.WhiteSpacePre {
+			t.Errorf("#%s white-space = %v, want pre", id, s.WhiteSpace)
+		}
+		if s.Height.Amount <= 0 {
+			t.Errorf("#%s lost its intrinsic viewport height", id)
+		}
+	}
+}
+
+// CSS remains authoritative: an explicit declaration overrides the
+// constructor value, and a longhand override must not zero the other edges.
+func TestLoadHTMLCSSOverridesIntrinsicStyle(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<switch id="sw" style="width:100px;height:50px"/>`+
+			`<card id="card" style="padding-top:4px"/>`, "")
+	sw := doc.QueryByID("sw").Style()
+	if sw.Width != layout.Px(100) || sw.Height != layout.Px(50) {
+		t.Errorf("CSS dimensions were ignored: %+v / %+v", sw.Width, sw.Height)
+	}
+	padding := doc.QueryByID("card").Style().Padding
+	if padding.Top != layout.Px(4) {
+		t.Errorf("CSS padding-top = %+v, want 4px", padding.Top)
+	}
+	if padding.Left != layout.Px(24) || padding.Bottom != layout.Px(24) || padding.Right != layout.Px(24) {
+		t.Errorf("a single padding longhand wiped the other intrinsic edges: %+v", padding)
+	}
+}
+
+// Container flow is CSS-owned. A programmatic Div is a flex column, but an
+// HTML <div> must keep CSS's block-flow default. DisplayNone is different:
+// it is an overlay's initial hidden state and must survive.
+func TestLoadHTMLFlowPropertiesStayCSSOwned(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg, `<div id="d"/><dialog id="dlg"/>`, "")
+	if got := doc.QueryByID("d").Style().Display; got != layout.DisplayBlock {
+		t.Errorf("<div> display = %v, want CSS block default", got)
+	}
+	if got := doc.QueryByID("d").Style().FlexDirection; got != layout.FlexDirectionRow {
+		t.Errorf("<div> flex-direction = %v, want CSS row default", got)
+	}
+	if got := doc.QueryByID("dlg").Style().Display; got != layout.DisplayNone {
+		t.Errorf("<dialog> lost its hidden initial state: display = %v", got)
+	}
+}
+
+func TestLoadHTMLGenericContainersDoNotWarn(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg, `<style>#x{width:10px}</style>`+
+		`<div><section><nav><ul><li>item</li></ul></nav>`+
+		`<article><label>Name</label><pre>code</pre><strong>bold</strong></article>`+
+		`<table><thead><tr><th>h</th></tr></thead><tbody><tr><td>d</td></tr></tbody></table>`+
+		`</section></div>`, "")
+	if warns := doc.Warnings(); len(warns) != 0 {
+		t.Errorf("ordinary HTML produced false warnings: %v", warns)
+	}
+}
+
+// --- declarative tags for the remaining widget constructors ---------------
+
+const declarativeTagHTML = `<descriptions id="desc" title="Details" columns="2" bordered="false" ` +
+	`items="Host: example.com; Status: 200 OK"/>` +
+	`<menubar id="mb" items="File, Edit, View" height="28"/>` +
+	`<rangeinput id="ri" min="10" max="90" low="20" high="70" step="5"/>` +
+	`<timepicker id="tp" value="12:34:56" seconds/>` +
+	`<virtualgrid id="vg" cols="3" rows="12" cell-width="60" cell-height="30" gap="4"/>` +
+	`<virtuallist id="vl" count="40" item-height="24"/>`
+
+func TestLoadHTMLDeclarativeWidgetTags(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg, declarativeTagHTML, "")
+	if warns := doc.Warnings(); len(warns) != 0 {
+		t.Fatalf("known declarative tags produced warnings: %v", warns)
+	}
+	if got := len(doc.Root.Children()); got != 6 {
+		t.Fatalf("root has %d children, want 6 (a self-closing tag must not swallow its siblings)", got)
+	}
+
+	desc, ok := doc.QueryByID("desc").(*widget.Descriptions)
+	if !ok {
+		t.Fatalf("#desc is %T, want *widget.Descriptions", doc.QueryByID("desc"))
+	}
+	if desc.Title() != "Details" || desc.Columns() != 2 || desc.Bordered() {
+		t.Errorf("descriptions attributes lost: title=%q columns=%d bordered=%v", desc.Title(), desc.Columns(), desc.Bordered())
+	}
+	if items := desc.Items(); len(items) != 2 || items[0].Label != "Host" || items[0].Value != "example.com" || items[1].Value != "200 OK" {
+		t.Errorf("descriptions items = %+v", items)
+	}
+
+	mb, ok := doc.QueryByID("mb").(*widget.MenuBar)
+	if !ok {
+		t.Fatalf("#mb is %T, want *widget.MenuBar", doc.QueryByID("mb"))
+	}
+	if mb.Height() != 28 {
+		t.Errorf("menubar height = %v, want 28", mb.Height())
+	}
+	if items := mb.Items(); len(items) != 3 || items[0].Label != "File" || items[2].Label != "View" {
+		t.Errorf("menubar items = %+v", items)
+	}
+
+	ri, ok := doc.QueryByID("ri").(*widget.RangeInput)
+	if !ok {
+		t.Fatalf("#ri is %T, want *widget.RangeInput", doc.QueryByID("ri"))
+	}
+	if ri.Low() != 20 || ri.High() != 70 {
+		t.Errorf("rangeinput value = [%v, %v], want [20, 70]", ri.Low(), ri.High())
+	}
+
+	tp, ok := doc.QueryByID("tp").(*widget.TimePicker)
+	if !ok {
+		t.Fatalf("#tp is %T, want *widget.TimePicker", doc.QueryByID("tp"))
+	}
+	if tp.Hour() != 12 || tp.Minute() != 34 || tp.Second() != 56 {
+		t.Errorf("timepicker value = %d:%d:%d, want 12:34:56", tp.Hour(), tp.Minute(), tp.Second())
+	}
+
+	vg, ok := doc.QueryByID("vg").(*widget.VirtualGrid)
+	if !ok {
+		t.Fatalf("#vg is %T, want *widget.VirtualGrid", doc.QueryByID("vg"))
+	}
+	if vg.Cols() != 3 || vg.RowCount() != 12 {
+		t.Errorf("virtualgrid dimensions = %dx%d, want 3x12", vg.Cols(), vg.RowCount())
+	}
+	// TotalHeight is rows * (cellHeight + gap), so it proves both attributes.
+	if got := vg.TotalHeight(); got != 12*(30+4) {
+		t.Errorf("virtualgrid total height = %v, want %v", got, 12*(30+4))
+	}
+
+	vl, ok := doc.QueryByID("vl").(*widget.VirtualList)
+	if !ok {
+		t.Fatalf("#vl is %T, want *widget.VirtualList", doc.QueryByID("vl"))
+	}
+	if got := vl.ContentHeight(); got != 40*24 {
+		t.Errorf("virtuallist content height = %v, want %v", got, 40*24)
+	}
+}
+
+// A non-self-closing tag can spell its items as body text, and that body must
+// win over the items attribute without eating the following sibling.
+func TestLoadHTMLDeclarativeTagBodyOverridesItems(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<descriptions id="desc" items="Old: value">Name: sample; Role: tester</descriptions>`+
+			`<menubar id="mb" items="Old">File, View</menubar>`+
+			`<p id="after">tail</p>`, "")
+	if warns := doc.Warnings(); len(warns) != 0 {
+		t.Errorf("body-form tags produced warnings: %v", warns)
+	}
+	desc := doc.QueryByID("desc").(*widget.Descriptions)
+	if items := desc.Items(); len(items) != 2 || items[0].Label != "Name" || items[1].Value != "tester" {
+		t.Errorf("body items did not override the attribute: %+v", items)
+	}
+	mb := doc.QueryByID("mb").(*widget.MenuBar)
+	if items := mb.Items(); len(items) != 2 || items[0].Label != "File" || items[1].Label != "View" {
+		t.Errorf("body menu items = %+v", items)
+	}
+	after := doc.QueryByID("after")
+	if after == nil {
+		t.Fatal("the tag body swallowed the following <p>")
+	}
+	if text, ok := after.(*widget.Text); !ok || text.Text() != "tail" {
+		t.Errorf("following sibling = %T %v, want Text(tail)", after, after)
+	}
+	if got := len(doc.Root.Children()); got != 3 {
+		t.Errorf("root has %d children, want 3", got)
+	}
+}
+
+// VirtualList returns early when no renderer is installed, so a declarative
+// tag needs a default one or it renders as an invisible box on its first frame.
+func TestLoadHTMLVirtualListTagRendersRows(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	doc := LoadHTMLDocument(tree, cfg,
+		`<div style="display:flex; flex-direction:column; width:300px; height:200px">`+
+			`<virtuallist id="vl" count="40" item-height="24" style="height:200px"/></div>`, "")
+	vl := doc.QueryByID("vl").(*widget.VirtualList)
+	CSSLayout(tree, doc.Root, 300, 200, cfg)
+	if vl.Bounds().IsEmpty() {
+		t.Fatal("virtuallist collapsed in CSS layout")
+	}
+	buf := render.NewCommandBuffer()
+	vl.Draw(buf)
+	if buf.Len() == 0 {
+		t.Fatal("declarative virtuallist painted nothing: default renderer is missing")
+	}
+}
+
+// All six tags must survive a real CSS layout pass with usable geometry.
+func TestLoadHTMLDeclarativeTagsUnderCSSLayout(t *testing.T) {
+	tree := core.NewTree()
+	cfg := widget.DefaultConfig()
+	html := `<div style="display:flex; flex-direction:column; width:400px; height:900px">` +
+		`<descriptions id="desc" style="height:120px"/>` +
+		`<menubar id="mb" style="height:32px"/>` +
+		`<rangeinput id="ri" style="height:40px"/>` +
+		`<timepicker id="tp" style="height:40px"/>` +
+		`<virtualgrid id="vg" style="height:200px"/>` +
+		`<virtuallist id="vl" style="height:200px"/></div>`
+	doc := LoadHTMLDocument(tree, cfg, html, "")
+	CSSLayout(tree, doc.Root, 400, 900, cfg)
+	prevBottom := float32(-1)
+	for _, id := range []string{"desc", "mb", "ri", "tp", "vg", "vl"} {
+		w := doc.QueryByID(id)
+		if w == nil {
+			t.Fatalf("#%s missing", id)
+		}
+		b := tree.Get(w.ElementID()).Layout().Bounds
+		if b.Width <= 0 || b.Height <= 0 {
+			t.Errorf("#%s collapsed in CSS layout: %+v", id, b)
+		}
+		if b.Y < prevBottom-1 {
+			t.Errorf("#%s overlaps the previous tag: y=%.1f, previous bottom=%.1f", id, b.Y, prevBottom)
+		}
+		prevBottom = b.Y + b.Height
+	}
 }

@@ -21,6 +21,13 @@ type itemInfo struct {
 	crossHint        float32 // explicit cross size (from width/height CSS property)
 	intrinsicCross   float32 // measured intrinsic cross size (for non-stretch alignment)
 	finalMain        float32
+	// Outer margins resolved against the container. Flex sizing consumes the
+	// outer size (content + margins) even though finalMain stays a content
+	// size; otherwise items with margins overflow their container.
+	marginMainStart  float32
+	marginMainEnd    float32
+	marginCrossStart float32
+	marginCrossEnd   float32
 }
 
 // layoutFlex performs flexbox layout on a container.
@@ -167,6 +174,18 @@ func (e *Engine) layoutFlex(nodeIdx int, availWidth, availHeight float32) {
 			maxMain:          maxMain,
 		}
 
+		// Resolve the item's own margins once. Percentages are relative to the
+		// container's inner width, as in CSS. Reversed directions keep the
+		// physical start/end used by Phase 5 placement (unchanged behaviour).
+		mTop, mRight, mBottom, mLeft := resolveEdges(cs.Margin, containerW)
+		if isRow {
+			items[i].marginMainStart, items[i].marginMainEnd = mLeft, mRight
+			items[i].marginCrossStart, items[i].marginCrossEnd = mTop, mBottom
+		} else {
+			items[i].marginMainStart, items[i].marginMainEnd = mTop, mBottom
+			items[i].marginCrossStart, items[i].marginCrossEnd = mLeft, mRight
+		}
+
 		// Cross hint (adjusted for border-box)
 		if isRow && !cs.Height.IsAuto() {
 			items[i].crossHint, _ = cs.Height.Resolve(crossSize)
@@ -288,8 +307,10 @@ func (e *Engine) layoutFlex(nodeIdx int, availWidth, availHeight float32) {
 				// for non-stretch alignment (center, flex-start, flex-end).
 				items[idx].intrinsicCross = crossVal
 			}
-			if crossVal > maxCross {
-				maxCross = crossVal
+			outerCross := crossVal +
+				items[idx].marginCrossStart + items[idx].marginCrossEnd
+			if outerCross > maxCross {
+				maxCross = outerCross
 			}
 		}
 		line.crossSize = maxCross
@@ -370,8 +391,9 @@ func (e *Engine) layoutFlex(nodeIdx int, availWidth, availHeight float32) {
 			childMainSize := items[idx].finalMain
 			// crossHint is the explicit cross size (from CSS width/height).
 			// intrinsicCross is the measured size when cross is auto.
-			// For stretch: item fills the line. For others: use explicit or intrinsic size.
+			// For stretch: item fills the line minus its own cross margins.
 			childCrossSize := items[idx].crossHint
+			crossMargins := items[idx].marginCrossStart + items[idx].marginCrossEnd
 
 			// AlignSelf / AlignItems for cross axis
 			align := style.AlignItems
@@ -381,21 +403,28 @@ func (e *Engine) layoutFlex(nodeIdx int, availWidth, availHeight float32) {
 
 			if align == AlignStretch {
 				if childCrossSize == 0 {
-					childCrossSize = line.crossSize
+					childCrossSize = line.crossSize - crossMargins
+					if childCrossSize < 0 {
+						childCrossSize = 0
+					}
 				}
 			} else if childCrossSize == 0 {
 				// Non-stretch: use intrinsic cross size measured in Phase 4.
 				childCrossSize = items[idx].intrinsicCross
 			}
 
+			// Alignment offsets must use the outer cross size, otherwise a
+			// centred or end-aligned item is pushed past the line by its own
+			// margins.
+			outerCrossSize := childCrossSize + crossMargins
 			crossItemOffset := float32(0)
 			switch align {
 			case AlignFlexStart:
 				// default
 			case AlignFlexEnd:
-				crossItemOffset = line.crossSize - childCrossSize
+				crossItemOffset = line.crossSize - outerCrossSize
 			case AlignCenter:
-				crossItemOffset = (line.crossSize - childCrossSize) / 2
+				crossItemOffset = (line.crossSize - outerCrossSize) / 2
 			case AlignStretch:
 				// already handled
 			}
@@ -503,7 +532,8 @@ func (e *Engine) layoutFlex(nodeIdx int, availWidth, availHeight float32) {
 		for _, line := range lines {
 			lineMain := float32(0)
 			for _, idx := range line.items {
-				lineMain += items[idx].finalMain
+				lineMain += items[idx].finalMain +
+					items[idx].marginMainStart + items[idx].marginMainEnd
 			}
 			lineMain += gap * float32(len(line.items)-1)
 			if lineMain > contentMain {
@@ -540,7 +570,11 @@ func (e *Engine) collectFlexLines(children []int, items []itemInfo, style *Style
 	for i, childIdx := range children {
 		cs := &e.nodes[childIdx].style
 
-		itemMain := items[i].hypotheticalMain
+		// Flex lines are packed with the item's OUTER main size: margins are
+		// part of the space an item consumes, not free space the container can
+		// hand out to flex-grow.
+		itemMain := items[i].hypotheticalMain +
+			items[i].marginMainStart + items[i].marginMainEnd
 		gapBefore := float32(0)
 		if len(line.items) > 0 {
 			gapBefore = gap
@@ -573,7 +607,8 @@ func (e *Engine) collectFlexLines(children []int, items []itemInfo, style *Style
 func (e *Engine) justifyMainAxis(justify JustifyContent, line flexLine, items []itemInfo, mainSize, gap float32) (offset, spacing float32) {
 	totalItemSize := float32(0)
 	for _, idx := range line.items {
-		totalItemSize += items[idx].finalMain
+		totalItemSize += items[idx].finalMain +
+			items[idx].marginMainStart + items[idx].marginMainEnd
 	}
 	totalGaps := gap * float32(len(line.items)-1)
 	freeSpace := mainSize - totalItemSize - totalGaps

@@ -1447,3 +1447,91 @@ func TestGridWithPadding(t *testing.T) {
 	expectResult(t, e, a, "a", 10, 10, 100, 100)
 	expectResult(t, e, b, "b", 110, 10, 100, 100)
 }
+
+// --- flex item margins ----------------------------------------------------
+
+// Margins must be part of the space an item consumes. Previously they were
+// only added to x/y and to the main-axis advance, so flex-grow distributed
+// the container width as if the margins did not exist and the items overflowed.
+func TestFlexItemMarginsReduceAvailableSpace(t *testing.T) {
+	e := New()
+	rootStyle := DefaultStyle()
+	rootStyle.Display = DisplayFlex
+	rootStyle.Width = Px(300)
+	rootStyle.Height = Px(100)
+	root := e.AddNode(rootStyle)
+
+	margin := EdgeValues{Top: Px(20), Right: Px(20), Bottom: Px(20), Left: Px(20)}
+	item := func() NodeID {
+		s := DefaultStyle()
+		s.FlexGrow = 1
+		s.Margin = margin
+		return e.AddNode(s)
+	}
+	a, b := item(), item()
+	e.SetChildren(root, []NodeID{a, b})
+	e.AddRoot(root)
+	e.Compute(300, 100)
+
+	// 300 - (4 * 20) margins = 220, split evenly => 110px content each.
+	// Cross stretch must also leave room for the vertical margins.
+	expectResult(t, e, a, "first", 20, 20, 110, 60)
+	expectResult(t, e, b, "second", 170, 20, 110, 60)
+
+	ra, rb := e.GetResult(a), e.GetResult(b)
+	if outer := rb.X + rb.Width + 20; !approx(outer, 300) {
+		t.Errorf("items overflow the container: outer right edge %.1f, want 300", outer)
+	}
+	if outer := ra.Y + ra.Height + 20; !approx(outer, 100) {
+		t.Errorf("items overflow the cross axis: outer bottom %.1f, want 100", outer)
+	}
+}
+
+// Wrapping decisions must use the outer main size too.
+func TestFlexWrapAccountsForMargins(t *testing.T) {
+	e := New()
+	rootStyle := DefaultStyle()
+	rootStyle.Display = DisplayFlex
+	rootStyle.FlexWrap = FlexWrapWrap
+	rootStyle.Width = Px(200)
+	rootStyle.Height = Px(200)
+	root := e.AddNode(rootStyle)
+
+	item := func() NodeID {
+		s := DefaultStyle()
+		s.Width = Px(90)
+		s.Height = Px(30)
+		s.Margin = EdgeValues{Top: Px(10), Right: Px(10), Bottom: Px(10), Left: Px(10)}
+		return e.AddNode(s)
+	}
+	a, b := item(), item()
+	e.SetChildren(root, []NodeID{a, b})
+	e.AddRoot(root)
+	e.Compute(200, 200)
+
+	// Each item is 90 + 10 + 10 = 110px outer, so two do not fit in 200px.
+	ra, rb := e.GetResult(a), e.GetResult(b)
+	if rb.Y <= ra.Y {
+		t.Errorf("second item did not wrap despite margins: a.y=%.1f b.y=%.1f", ra.Y, rb.Y)
+	}
+}
+
+// A single line still fills the container cross axis, but a margin'd item
+// must be inset by its own cross margins rather than painted full height.
+func TestFlexStretchLeavesRoomForCrossMargins(t *testing.T) {
+	e := New()
+	rootStyle := DefaultStyle()
+	rootStyle.Display = DisplayFlex
+	rootStyle.Width = Px(200)
+	rootStyle.Height = Px(100)
+	root := e.AddNode(rootStyle)
+
+	s := DefaultStyle()
+	s.FlexGrow = 1
+	s.Margin = EdgeValues{Top: Px(10), Bottom: Px(10)}
+	child := e.AddNode(s)
+	e.SetChildren(root, []NodeID{child})
+	e.AddRoot(root)
+	e.Compute(200, 100)
+	expectResult(t, e, child, "child", 0, 10, 200, 80)
+}

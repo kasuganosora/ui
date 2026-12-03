@@ -121,6 +121,122 @@ func TestNotificationAndTabsSettersRepaint(t *testing.T) {
 	}
 }
 
+// --- Tree multi-selection -------------------------------------------------
+
+func newMultiTree(t *testing.T) (*Tree, *core.Tree, []*TreeNode) {
+	t.Helper()
+	tree := newTestTree()
+	tr := NewTree(tree, DefaultConfig())
+	tr.SetItemHeight(28)
+	setBounds(tree, tr, 0, 0, 300, 300)
+	a := &TreeNode{Key: "a", Label: "A"}
+	b := &TreeNode{Key: "b", Label: "B"}
+	c := &TreeNode{Key: "c", Label: "C"}
+	d := &TreeNode{Key: "d", Label: "D"}
+	tr.SetRoots([]*TreeNode{a, b, c, d})
+	tr.SetMultiSelect(true)
+	return tr, tree, []*TreeNode{a, b, c, d}
+}
+
+func treeClick(tree *core.Tree, tr *Tree, y float32, mods event.Modifiers) {
+	core.NewDispatcher(tree).Dispatch(tr.ElementID(), &event.Event{
+		Type: event.MouseClick, Button: event.MouseButtonLeft,
+		GlobalX: 120, GlobalY: y, Modifiers: mods,
+	})
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestTreeCtrlShiftClickSelection(t *testing.T) {
+	tr, tree, nodes := newMultiTree(t)
+	var reports [][]string
+	tr.OnSelectionChange(func(keys []string) { reports = append(reports, keys) })
+
+	treeClick(tree, tr, 14, event.Modifiers{})           // row a
+	treeClick(tree, tr, 70, event.Modifiers{Ctrl: true}) // row c
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"a", "c"}) {
+		t.Fatalf("Ctrl+click selection = %v, want [a c]", got)
+	}
+	// Ctrl+click moves the Shift anchor to c, so a following Shift+click on d
+	// selects c..d rather than a..d — the standard list-selection contract.
+	treeClick(tree, tr, 98, event.Modifiers{Shift: true})
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"c", "d"}) {
+		t.Errorf("Shift+click selection = %v, want [c d]", got)
+	}
+	for i, n := range nodes {
+		want := i >= 2
+		if n.Selected != want {
+			t.Errorf("node %q highlight = %v, want %v", n.Key, n.Selected, want)
+		}
+	}
+	if len(reports) != 3 {
+		t.Errorf("OnSelectionChange fired %d times, want 3", len(reports))
+	}
+
+	treeClick(tree, tr, 42, event.Modifiers{Ctrl: true}) // toggle b on
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"b", "c", "d"}) {
+		t.Errorf("Ctrl toggle = %v, want [b c d]", got)
+	}
+	treeClick(tree, tr, 14, event.Modifiers{}) // plain click collapses to one
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"a"}) {
+		t.Errorf("plain click selection = %v, want [a]", got)
+	}
+}
+
+func TestTreeProgrammaticSelectionAndSingleMode(t *testing.T) {
+	tr, _, _ := newMultiTree(t)
+	tr.SetSelectedKeys([]string{"b", "d", "missing"})
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"b", "d"}) {
+		t.Fatalf("SetSelectedKeys = %v, want [b d] (unknown keys ignored)", got)
+	}
+	tr.SelectAll()
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"a", "b", "c", "d"}) {
+		t.Errorf("SelectAll = %v", got)
+	}
+	tr.ClearSelection()
+	if len(tr.SelectedKeys()) != 0 {
+		t.Errorf("ClearSelection left %v", tr.SelectedKeys())
+	}
+
+	tr.SetSelectedKeys([]string{"a", "b", "c"})
+	tr.SetMultiSelect(false)
+	if tr.MultiSelect() {
+		t.Error("multi-select was not disabled")
+	}
+	if got := tr.SelectedKeys(); len(got) != 1 {
+		t.Errorf("disabling multi-select left %v, want one key", got)
+	}
+}
+
+func TestTreeKeyboardShiftRangeSelection(t *testing.T) {
+	tr, tree, _ := newMultiTree(t)
+	id := tr.ElementID()
+	keyDown(tree, id, event.KeyArrowDown, event.Modifiers{}) // cursor 0, selects a
+	keyDown(tree, id, event.KeyArrowDown, event.Modifiers{Shift: true})
+	keyDown(tree, id, event.KeyArrowDown, event.Modifiers{Shift: true})
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"a", "b", "c"}) {
+		t.Fatalf("Shift+ArrowDown range = %v, want [a b c]", got)
+	}
+	keyDown(tree, id, event.KeyEnd, event.Modifiers{})
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"d"}) {
+		t.Errorf("End selection = %v, want [d]", got)
+	}
+	keyDown(tree, id, event.KeyA, event.Modifiers{Ctrl: true})
+	if got := tr.SelectedKeys(); !sameStrings(got, []string{"a", "b", "c", "d"}) {
+		t.Errorf("Ctrl+A selection = %v", got)
+	}
+}
+
 func TestTreeMouseSelectAndExpand(t *testing.T) {
 	tree := newTestTree()
 	cfg := DefaultConfig()

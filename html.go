@@ -10,9 +10,23 @@ import (
 	"github.com/kasuganosora/ui/css"
 	"github.com/kasuganosora/ui/layout"
 	uimath "github.com/kasuganosora/ui/math"
+	"github.com/kasuganosora/ui/render"
 	"github.com/kasuganosora/ui/theme"
 	"github.com/kasuganosora/ui/widget"
 )
+
+// cssExplicitHeightKey marks an element whose height came from an author CSS
+// declaration. AutoLayout reads it through Element.Property.
+const cssExplicitHeightKey = "goui.css.explicit-height"
+
+// ParseWarning describes a recoverable HTML parsing issue. An unrecognised
+// tag falls back to a Div, so a typo such as <hexviwe> would otherwise render
+// as an empty box with no explanation. Hosts can surface Warnings() in a
+// console or status bar instead of debugging a silent layout hole.
+type ParseWarning struct {
+	Tag     string
+	Message string
+}
 
 // Document represents a parsed HTML document with query capabilities.
 type Document struct {
@@ -20,6 +34,9 @@ type Document struct {
 	ids     map[string]widget.Widget
 	classes map[string][]widget.Widget
 	tags    map[string][]widget.Widget
+
+	// warnings collects non-fatal parse problems for the host to inspect.
+	warnings []ParseWarning
 
 	// cleanups tracks unsubscribe functions for reactive bindings.
 	cleanups []func()
@@ -56,6 +73,15 @@ func (d *Document) QueryByClass(class string) []widget.Widget {
 // QueryByTag returns all widgets with the given HTML tag name.
 func (d *Document) QueryByTag(tag string) []widget.Widget {
 	return d.tags[tag]
+}
+
+// Warnings returns the non-fatal parse problems recorded while building this
+// document. The returned slice is a copy; an empty slice means the markup
+// contained no unknown tags.
+func (d *Document) Warnings() []ParseWarning {
+	out := make([]ParseWarning, len(d.warnings))
+	copy(out, d.warnings)
+	return out
 }
 
 // OnClick binds a click handler to a button identified by HTML id.
@@ -302,6 +328,11 @@ type htmlParser struct {
 	pos   int
 	sheet *css.Stylesheet
 	doc   *Document
+	// selfClosing is true while parsing a `<tag/>` element. It suppresses body
+	// consumption (text, children, closing tag) but must never suppress widget
+	// creation: a self-closing tag is an empty element, not a missing one.
+	selfClosing bool
+
 	// widgetInfo tracks element info for CSS matching after tree construction.
 	widgetInfo []widgetStyleInfo
 	// radioGroups maps group name to RadioGroup for radio button grouping.
@@ -399,6 +430,9 @@ type containerWidget interface {
 }
 
 func (p *htmlParser) parseChildren(parent containerWidget, ancestorStack []css.ElementInfo) {
+	if p.selfClosing {
+		return
+	}
 	for p.pos < len(p.src) {
 		p.skipWhitespace()
 		if p.pos >= len(p.src) {
@@ -444,6 +478,12 @@ func (p *htmlParser) parseElement(parent containerWidget, ancestors []css.Elemen
 		p.pos++
 	}
 	p.expect('>')
+
+	// Nested parseElement calls save/restore this, so a self-closing parent
+	// cannot leak its "no body" state into a following sibling.
+	prevSelfClosing := p.selfClosing
+	p.selfClosing = selfClose
+	defer func() { p.selfClosing = prevSelfClosing }()
 
 	id := attrs["id"]
 	classes := strings.Fields(attrs["class"])
@@ -559,13 +599,10 @@ func (p *htmlParser) parseElement(parent containerWidget, ancestors []css.Elemen
 		return
 	}
 
-	// Void elements are done. Virtualised viewport tags are the exception:
-	// they accept both <hexview .../> and <hexview>...</hexview>, and the main
-	// switch below owns their attribute handling, so they must not be dropped
-	// by the generic self-closing early return.
-	if selfClose && !isViewportTag(tag) {
-		return
-	}
+	// Void elements are done. Everything else — including `<button/>`,
+	// `<table/>` and plain `<div/>` — is still a real widget. Only its body is
+	// empty; readTextContent/parseChildren/skipClosingTag honour selfClosing.
+	// The old early return here silently dropped every such widget.
 
 	// Build ancestor info for this element (used by children)
 	selfInfo := css.ElementInfo{
@@ -1451,6 +1488,12 @@ func (p *htmlParser) parseElement(parent containerWidget, ancestors []css.Elemen
 		parent.AppendChild(pc)
 
 	default: // div, nav, section, article, and unknown tags
+		if !isGenericHTMLTag(tag) && p.doc != nil {
+			p.doc.warnings = append(p.doc.warnings, ParseWarning{
+				Tag:     tag,
+				Message: fmt.Sprintf("unknown tag <%s> fell back to <div>", tag),
+			})
+		}
 		d := widget.NewDiv(p.tree, p.cfg)
 		applyDivStyle(d, inlineStyle)
 		if len(classes) > 0 {
@@ -1567,6 +1610,94 @@ func (p *htmlParser) parseMilestone3(tag string, attrs map[string]string, id str
 		w = widget.NewDockLayout(p.tree, p.cfg)
 	case "terminal":
 		w = widget.NewTerminal(p.tree, p.cfg)
+	case "descriptions":
+		d := widget.NewDescriptions(p.tree, p.cfg)
+		d.SetTitle(attrs["title"])
+		if n := htmlIntAttr(attrs, "columns", 0); n > 0 {
+			d.SetColumns(n)
+		}
+		if v, ok := attrs["bordered"]; ok {
+			d.SetBordered(htmlBoolAttr(v))
+		}
+		for _, item := range parseDescriptionItems(attrs["items"]) {
+			d.AddItem(item)
+		}
+		w = d
+	case "menubar":
+		mb := widget.NewMenuBar(p.tree, p.cfg)
+		if h := htmlFloatAttr(attrs, "height", 0); h > 0 {
+			mb.SetHeight(h)
+		}
+		for _, label := range splitTagList(attrs["items"]) {
+			mb.AddItem(widget.MenuBarItem{Label: label})
+		}
+		w = mb
+	case "rangeinput":
+		minV := htmlFloatAttr(attrs, "min", 0)
+		maxV := htmlFloatAttr(attrs, "max", 100)
+		if maxV <= minV {
+			maxV = minV + 1
+		}
+		ri := widget.NewRangeInput(p.tree, minV, maxV, p.cfg)
+		if _, ok := attrs["low"]; ok {
+			low := htmlFloatAttr(attrs, "low", minV)
+			high := htmlFloatAttr(attrs, "high", maxV)
+			if high < low {
+				high = low
+			}
+			ri.SetRange(low, high)
+		}
+		if step := htmlFloatAttr(attrs, "step", 0); step > 0 {
+			ri.SetStep(step)
+		}
+		w = ri
+	case "timepicker":
+		tp := widget.NewTimePicker(p.tree, p.cfg)
+		if v, ok := attrs["value"]; ok {
+			if h, m, s, ok := parseTimeValue(v); ok {
+				tp.SetTime(h, m, s)
+			}
+		}
+		if v, ok := attrs["seconds"]; ok {
+			tp.SetShowSeconds(htmlBoolAttr(v))
+		}
+		if v, ok := attrs["open"]; ok {
+			tp.SetOpen(htmlBoolAttr(v))
+		}
+		w = tp
+	case "virtualgrid":
+		cols := htmlIntAttr(attrs, "cols", 1)
+		if cols < 1 {
+			cols = 1
+		}
+		rows := htmlIntAttr(attrs, "rows", 0)
+		vg := widget.NewVirtualGrid(p.tree, cols, rows, p.cfg)
+		cw := htmlFloatAttr(attrs, "cell-width", 0)
+		ch := htmlFloatAttr(attrs, "cell-height", 0)
+		if cw > 0 || ch > 0 {
+			if cw <= 0 {
+				cw = 100
+			}
+			if ch <= 0 {
+				ch = 100
+			}
+			vg.SetCellSize(cw, ch)
+		}
+		if gap := htmlFloatAttr(attrs, "gap", -1); gap >= 0 {
+			vg.SetGap(gap)
+		}
+		w = vg
+	case "virtuallist":
+		vl := widget.NewVirtualList(p.tree, p.cfg)
+		vl.SetItemCount(htmlIntAttr(attrs, "count", 0))
+		if h := htmlFloatAttr(attrs, "item-height", 0); h > 0 {
+			vl.SetItemHeight(h)
+		}
+		// A virtualised surface with no renderer draws nothing at all. Give a
+		// declarative tag a visible striped row so it is usable on its own;
+		// hosts can replace it afterwards via SetRenderItem.
+		vl.SetRenderItem(defaultVirtualListItemRenderer(p.cfg))
+		w = vl
 	default:
 		return false
 	}
@@ -1583,7 +1714,9 @@ func (p *htmlParser) parseMilestone3(tag string, attrs map[string]string, id str
 			return true
 		}
 	}
-	p.readTextContent(tag)
+	if body := strings.TrimSpace(p.readTextContent(tag)); body != "" {
+		applyTagText(w, tag, body)
+	}
 	return true
 }
 
@@ -1779,51 +1912,29 @@ func (p *htmlParser) applyCSS() {
 		inline := css.ParseInlineDeclarations(info.inlineCSS)
 		computed := css.ResolveStyle(p.sheet, el, info.ancestors, inline)
 
-		// Apply layout style.
-		// Form controls (input, textarea, button) manage their own height and padding
-		// via their constructors/SetRows. Only override those dimensions when CSS
-		// explicitly specifies them; otherwise preserve the widget's own values.
-		newStyle := computed.Layout
-		switch info.widget.(type) {
-		case *widget.Input, *widget.TextArea, *widget.Button:
-			existing := info.widget.Style()
-			if _, hasH := computed.Raw["height"]; !hasH {
-				newStyle.Height = existing.Height
-			}
-			hasPadding := false
-			for _, pp := range []string{"padding", "padding-top", "padding-bottom", "padding-left", "padding-right"} {
-				if _, ok := computed.Raw[pp]; ok {
-					hasPadding = true
-					break
-				}
-			}
-			if !hasPadding {
-				newStyle.Padding = existing.Padding
-			}
-		case *widget.HexView, *widget.PlainTextView:
-			// These are virtualised viewports, not growing containers. Their
-			// constructors set an intrinsic height (PreferredHeight) and
-			// overflow:scroll so a multi-megabyte payload neither stretches
-			// the page nor loses its scrollable surface. Keep those hints
-			// unless the stylesheet explicitly overrides each property.
-			existing := info.widget.Style()
-			if !hasCSSDecl(computed.Raw, "height") {
-				newStyle.Height = existing.Height
-			}
-			// Only "overflow" is resolved by css.buildComputedStyle today;
-			// checking overflow-x/y here would suppress the hint without
-			// actually applying the author's value.
-			if !hasCSSDecl(computed.Raw, "overflow") {
-				newStyle.Overflow = existing.Overflow
-			}
-			if !hasCSSDecl(computed.Raw, "white-space") {
-				newStyle.WhiteSpace = existing.WhiteSpace
-			}
-			if !hasCSSDecl(computed.Raw, "display") {
-				newStyle.Display = existing.Display
+		// Apply layout style as a cascade over the widget's constructor style.
+		// Many widgets set intrinsic sizes, padding, overflow or flex-item
+		// hints in their constructors (Select/TextArea are 32px tall, Switch
+		// is 44x22, HexView/PlainTextView are scrollable viewports, ...).
+		// Starting from layout.DefaultStyle() used to zero all of them, which
+		// is why the old code carried a growing per-widget-type allowlist.
+		// css.ApplyDeclarations keeps those intrinsic values for properties
+		// the stylesheet did not declare, while CSS still wins everywhere it
+		// is explicit. Container-flow properties stay CSS-owned (see
+		// intrinsicLayoutBase), so an HTML <div> keeps block flow rather than
+		// inheriting the programmatic Div's flex-column default.
+		base := intrinsicLayoutBase(info.widget.Style())
+		info.widget.SetStyle(css.ApplyDeclarations(base, computed.Raw))
+
+		// AutoLayout estimates a section's height from widget types. Record an
+		// author-declared height separately so that estimate can honour it for
+		// tags without a dedicated rule, without mistaking a constructor's
+		// intrinsic size hint for a CSS declaration.
+		if raw, ok := computed.Raw["height"]; ok {
+			if px, ok := parseCSSPx(raw); ok && px > 0 {
+				p.tree.SetProperty(info.widget.ElementID(), cssExplicitHeightKey, px)
 			}
 		}
-		info.widget.SetStyle(newStyle)
 
 		// Apply visual properties to specific widget types
 		applyVisualProps(info.widget, &computed)
@@ -1917,6 +2028,9 @@ func applyVisualProps(w widget.Widget, cs *css.ComputedStyle) {
 }
 
 func (p *htmlParser) readTextContent(tag string) string {
+	if p.selfClosing {
+		return ""
+	}
 	start := p.pos
 	closing := "</" + tag + ">"
 	idx := strings.Index(p.src[p.pos:], closing)
@@ -2017,6 +2131,9 @@ func (p *htmlParser) skipWhitespace() {
 }
 
 func (p *htmlParser) skipClosingTag(tag string) {
+	if p.selfClosing {
+		return
+	}
 	closing := "</" + tag + ">"
 	if p.pos+len(closing) <= len(p.src) && strings.ToLower(p.src[p.pos:p.pos+len(closing)]) == closing {
 		p.pos += len(closing)
@@ -2310,10 +2427,163 @@ func parsePx(val string) (float32, error) {
 	return float32(f), err
 }
 
-// isViewportTag marks the virtualised, non-container widgets that accept both
-// self-closing and content-bearing HTML forms.
-func isViewportTag(tag string) bool {
-	return tag == "hexview" || tag == "plaintextview"
+// genericHTMLTags are ordinary HTML elements that intentionally render as a
+// Div. Everything else reaching the default branch is a probable typo or an
+// unwired widget tag, which is worth reporting instead of silently hiding.
+var genericHTMLTags = map[string]bool{
+	"div": true, "section": true, "article": true, "nav": true,
+	"ul": true, "ol": true, "li": true, "dl": true, "dt": true, "dd": true,
+	"label": true, "fieldset": true, "legend": true, "form": true,
+	"pre": true, "code": true, "kbd": true, "samp": true, "var": true,
+	"strong": true, "b": true, "em": true, "i": true, "u": true, "s": true,
+	"small": true, "big": true, "mark": true, "sub": true, "sup": true,
+	"blockquote": true, "cite": true, "q": true, "abbr": true,
+	"figure": true, "figcaption": true, "details": true, "summary": true,
+	"thead": true, "tbody": true, "tfoot": true, "tr": true, "td": true,
+	"th": true, "caption": true, "colgroup": true, "center": true,
+	"address": true, "time": true, "del": true, "ins": true, "hr": true,
+	"picture": true, "source": true, "template": true, "slot": true,
+	"output": true, "iframe": true, "custom": true, "style": true,
+	// Library-specific child tag consumed by parseListItems, not parseElement.
+	"list-item": true,
+}
+
+func isGenericHTMLTag(tag string) bool { return genericHTMLTags[tag] }
+
+// --- attribute helpers for the declarative widget tags ---------------------
+
+// parseCSSPx reads a px length from a computed declaration. A bare number is
+// accepted too because inline styles in this library are forgiving.
+func parseCSSPx(s string) (float32, bool) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.TrimSuffix(s, "px")
+	n, err := strconv.ParseFloat(strings.TrimSpace(s), 32)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return float32(n), true
+}
+
+func htmlFloatAttr(attrs map[string]string, key string, fallback float32) float32 {
+	if v, ok := attrs[key]; ok {
+		if n, err := strconv.ParseFloat(strings.TrimSpace(v), 32); err == nil {
+			return float32(n)
+		}
+	}
+	return fallback
+}
+
+func htmlIntAttr(attrs map[string]string, key string, fallback int) int {
+	if v, ok := attrs[key]; ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+// splitTagList accepts the forgiving comma/semicolon/newline syntax used by
+// declarative lists, e.g. items="File, Edit, View".
+func splitTagList(s string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n'
+	}) {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// parseDescriptionItems reads "Label: Value; Label2: Value2". Only the first
+// colon separates the pair, so values containing URLs are preserved.
+func parseDescriptionItems(s string) []widget.DescriptionItem {
+	var out []widget.DescriptionItem
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ';' || r == '\n'
+	}) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		label, value := part, ""
+		if i := strings.Index(part, ":"); i >= 0 {
+			label = strings.TrimSpace(part[:i])
+			value = strings.TrimSpace(part[i+1:])
+		}
+		out = append(out, widget.DescriptionItem{Label: label, Value: value})
+	}
+	return out
+}
+
+func parseTimeValue(s string) (int, int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, 0, 0, false
+	}
+	h, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	m, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	sec := 0
+	if len(parts) == 3 {
+		sec, err = strconv.Atoi(parts[2])
+		if err != nil {
+			return 0, 0, 0, false
+		}
+	}
+	if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59 {
+		return 0, 0, 0, false
+	}
+	return h, m, sec, true
+}
+
+// applyTagText lets a non-self-closing tag carry its items in the body, which
+// is the HTML-native spelling of items="...". The body wins over the
+// attribute so both forms are unambiguous.
+func applyTagText(w widget.Widget, tag, body string) {
+	switch tag {
+	case "descriptions":
+		d, ok := w.(*widget.Descriptions)
+		if !ok {
+			return
+		}
+		d.ClearItems()
+		for _, item := range parseDescriptionItems(body) {
+			d.AddItem(item)
+		}
+	case "menubar":
+		mb, ok := w.(*widget.MenuBar)
+		if !ok {
+			return
+		}
+		mb.ClearItems()
+		for _, label := range splitTagList(body) {
+			mb.AddItem(widget.MenuBarItem{Label: label})
+		}
+	}
+}
+
+// defaultVirtualListItemRenderer keeps a declarative <virtuallist> visible
+// without forcing the host to register a renderer before the first frame.
+func defaultVirtualListItemRenderer(cfg *widget.Config) func(int, *render.CommandBuffer, float32, float32, float32, float32) {
+	return func(index int, buf *render.CommandBuffer, x, y, w, h float32) {
+		fill := cfg.BgColor
+		if index%2 == 1 {
+			fill = cfg.BgColor.Lerp(cfg.TextColor, 0.05)
+		}
+		buf.DrawRect(render.RectCmd{
+			Bounds:      uimath.NewRect(x, y, w, h),
+			FillColor:   fill,
+			BorderColor: cfg.Hairline(),
+			BorderWidth: 1,
+		}, 1, 1)
+	}
 }
 
 // htmlBoolAttr interprets an HTML boolean attribute. A bare attribute is
@@ -2359,14 +2629,55 @@ func parseHexBytes(s string) []byte {
 	return out
 }
 
-// hasCSSDecl reports whether any of the named CSS declarations were supplied
-// by the stylesheet or the inline style. Property names are normalised to
-// lower case by the CSS parser.
-func hasCSSDecl(raw map[string]string, names ...string) bool {
-	for _, name := range names {
-		if _, ok := raw[name]; ok {
-			return true
-		}
+// intrinsicLayoutBase extracts the constructor-authored properties that are
+// part of a widget's behaviour rather than of CSS flow. The remaining fields
+// keep layout.DefaultStyle() values, because HTML elements must follow CSS
+// defaults for display / flex-direction / justify-content / align-* even
+// though a programmatically created Div defaults to a flex column.
+//
+// The result is only a base: css.ApplyDeclarations then overlays every
+// property the stylesheet actually declared, so an explicit CSS width still
+// beats a constructor width.
+func intrinsicLayoutBase(existing layout.Style) layout.Style {
+	base := layout.DefaultStyle()
+	// DisplayNone is a widget's initial state (Dialog and other overlays set
+	// it in their constructor), not a CSS flow preference. Preserve it when
+	// the stylesheet is silent; an explicit `display` rule still wins below.
+	if existing.Display == layout.DisplayNone {
+		base.Display = layout.DisplayNone
 	}
-	return false
+	base.Position = existing.Position
+	base.Overflow = existing.Overflow
+	base.BoxSizing = existing.BoxSizing
+	base.Width = existing.Width
+	base.Height = existing.Height
+	base.MinWidth = existing.MinWidth
+	base.MinHeight = existing.MinHeight
+	base.MaxWidth = existing.MaxWidth
+	base.MaxHeight = existing.MaxHeight
+	base.Margin = existing.Margin
+	base.Padding = existing.Padding
+	base.Border = existing.Border
+	base.Top = existing.Top
+	base.Right = existing.Right
+	base.Bottom = existing.Bottom
+	base.Left = existing.Left
+	base.Gap = existing.Gap
+	base.RowGap = existing.RowGap
+	base.ColumnGap = existing.ColumnGap
+	base.FlexGrow = existing.FlexGrow
+	base.FlexShrink = existing.FlexShrink
+	base.FlexBasis = existing.FlexBasis
+	base.AlignSelf = existing.AlignSelf
+	base.Order = existing.Order
+	base.GridTemplateColumns = existing.GridTemplateColumns
+	base.GridTemplateRows = existing.GridTemplateRows
+	base.GridColumnStart = existing.GridColumnStart
+	base.GridColumnEnd = existing.GridColumnEnd
+	base.GridRowStart = existing.GridRowStart
+	base.GridRowEnd = existing.GridRowEnd
+	base.FontSize = existing.FontSize
+	base.WhiteSpace = existing.WhiteSpace
+	base.TextOverflow = existing.TextOverflow
+	return base
 }

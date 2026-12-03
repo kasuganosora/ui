@@ -121,6 +121,35 @@ func buildComputedStyle(props map[string]string) ComputedStyle {
 	return cs
 }
 
+// ApplyDeclarations overlays already-cascaded CSS declarations onto a caller
+// supplied base layout style instead of layout.DefaultStyle(). This lets a
+// host treat a widget's constructor style as its user-agent defaults: CSS
+// still wins for every property the author declared, while intrinsic sizes,
+// padding, overflow and flex-item hints survive undeclared.
+//
+// props must already be the resolved cascade (see ComputedStyle.Raw from
+// ResolveStyle). Reusing applyProperty keeps shorthand/longhand behaviour
+// identical to buildComputedStyle.
+func ApplyDeclarations(base layout.Style, props map[string]string) layout.Style {
+	cs := ComputedStyle{
+		Layout: base,
+		Raw:    props,
+	}
+	// Map iteration is randomised, so a shorthand and its longhand would
+	// otherwise race ("padding" vs "padding-left"). Sorted keys put the
+	// shorter shorthand first and let the more specific longhand win, which
+	// is also deterministic across processes.
+	keys := make([]string, 0, len(props))
+	for key := range props {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		applyProperty(&cs, key, props[key])
+	}
+	return cs.Layout
+}
+
 // applyProperty applies a single CSS property to a ComputedStyle.
 func applyProperty(cs *ComputedStyle, prop, val string) {
 	switch prop {

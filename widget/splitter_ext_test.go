@@ -165,3 +165,110 @@ func TestSplitterReleasesDragOnCancel(t *testing.T) {
 		t.Fatal("TouchCancel left the splitter dragging")
 	}
 }
+
+// --- keyboard adjustment and reset ---------------------------------------
+
+// The mouse-free path is only usable if the divider is a real tab stop and
+// the tree's keyboard router reaches it. Dispatching a KeyDown straight at
+// the element would pass even if SetFocusable were removed, so this case
+// goes through Focused()/RouteKey instead.
+func TestSplitterKeyboardReachability(t *testing.T) {
+	s, tree, _ := newSplitterTest(t, SplitterHorizontal)
+	id := s.ElementID()
+	if !tree.IsFocusable(id) {
+		t.Fatal("splitter divider is not a tab stop; Tab cannot reach keyboard resize")
+	}
+	tree.SetFocused(id, true)
+	if got := tree.Focused(); got != id {
+		t.Fatalf("focused element = %v, want the splitter %v", got, id)
+	}
+	tree.RouteKey(&event.Event{Type: event.KeyDown, Key: event.KeyArrowRight})
+	if got := s.Ratio(); !approxF(got, 0.52) {
+		t.Fatalf("routed ArrowRight ratio = %.3f, want 0.52", got)
+	}
+	tree.RouteKey(&event.Event{Type: event.KeyDown, Key: event.KeyHome})
+	if got := s.Ratio(); !approxF(got, 0.5) {
+		t.Fatalf("routed Home ratio = %.3f, want the reset 0.5", got)
+	}
+}
+
+func TestSplitterKeyboardAdjustsRatio(t *testing.T) {
+	s, tree, _ := newSplitterTest(t, SplitterHorizontal)
+	var seen []float32
+	s.OnRatioChange(func(r float32) { seen = append(seen, r) })
+	id := s.ElementID()
+
+	keyDown(tree, id, event.KeyArrowRight, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.52) {
+		t.Fatalf("ArrowRight ratio = %.3f, want 0.52", got)
+	}
+	keyDown(tree, id, event.KeyArrowRight, event.Modifiers{Shift: true})
+	if got := s.Ratio(); !approxF(got, 0.62) {
+		t.Fatalf("Shift+ArrowRight ratio = %.3f, want 0.62", got)
+	}
+	keyDown(tree, id, event.KeyArrowLeft, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.60) {
+		t.Fatalf("ArrowLeft ratio = %.3f, want 0.60", got)
+	}
+	// The cross-axis keys belong to the child panels, not the divider.
+	keyDown(tree, id, event.KeyArrowUp, event.Modifiers{})
+	keyDown(tree, id, event.KeyArrowDown, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.60) {
+		t.Errorf("vertical arrows changed a horizontal split: %.3f", got)
+	}
+	if len(seen) != 3 {
+		t.Errorf("OnRatioChange fired %d times, want 3 (no-op keys must be silent)", len(seen))
+	}
+
+	keyDown(tree, id, event.KeyHome, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.5) {
+		t.Errorf("Home ratio = %.3f, want reset to 0.5", got)
+	}
+	keyDown(tree, id, event.KeyHome, event.Modifiers{})
+	if len(seen) != 4 {
+		t.Errorf("a no-op reset fired OnRatioChange: %d notifications", len(seen))
+	}
+}
+
+func TestSplitterVerticalKeyboardAndResetRatio(t *testing.T) {
+	s, tree, _ := newSplitterTest(t, SplitterVertical)
+	s.SetResetRatio(0.7)
+	if got := s.ResetRatioValue(); !approxF(got, 0.7) {
+		t.Fatalf("reset ratio = %.3f, want 0.7", got)
+	}
+	id := s.ElementID()
+	keyDown(tree, id, event.KeyArrowRight, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.5) {
+		t.Errorf("horizontal arrow changed a vertical split: %.3f", got)
+	}
+	keyDown(tree, id, event.KeyArrowDown, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.52) {
+		t.Errorf("ArrowDown ratio = %.3f, want 0.52", got)
+	}
+	keyDown(tree, id, event.KeyHome, event.Modifiers{})
+	if got := s.Ratio(); !approxF(got, 0.7) {
+		t.Errorf("Home ratio = %.3f, want custom reset 0.7", got)
+	}
+}
+
+func TestSplitterDoubleClickResetsRatio(t *testing.T) {
+	s, tree, _ := newSplitterTest(t, SplitterHorizontal)
+	s.SetRatio(0.3)
+	splitterMouse(tree, s.ElementID(), event.MouseDoubleClick, event.MouseButtonLeft, 200, 150)
+	// The bar is now at 0.3*400 = x=120; a double-click at x=200 is off-bar.
+	if got := s.Ratio(); !approxF(got, 0.3) {
+		t.Fatalf("off-bar double-click reset the split: %.3f", got)
+	}
+	splitterMouse(tree, s.ElementID(), event.MouseDoubleClick, event.MouseButtonLeft, 120, 150)
+	if got := s.Ratio(); !approxF(got, 0.5) {
+		t.Errorf("on-bar double-click ratio = %.3f, want 0.5", got)
+	}
+}
+
+func approxF(a, b float32) bool {
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d < 0.0001
+}

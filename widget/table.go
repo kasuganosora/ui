@@ -41,13 +41,16 @@ type TableColumn struct {
 
 // RowEventContext provides context for row events. GlobalX/GlobalY and
 // ColIndex are populated by Table for every row event; a context-menu host
-// uses the coordinates to place its menu at the pointer.
+// uses the coordinates to place its menu at the pointer. Keyboard is true for
+// Enter activation, where the coordinates are the table origin rather than a
+// pointer position.
 type RowEventContext struct {
 	RowIndex  int
 	ColIndex  int
 	GlobalX   float32
 	GlobalY   float32
 	Modifiers event.Modifiers
+	Keyboard  bool
 }
 
 // CellEventContext provides context for cell events.
@@ -69,6 +72,11 @@ type Table struct {
 	size       Size   // table size
 	rowKey     string // field name for unique row id
 	hoveredRow int    // -1 = none
+
+	// Keyboard cursor. It is independent of selection: a host that disabled
+	// row selection can still receive Enter / OnRowClick from the keyboard.
+	cursorRow int
+	focused   bool
 
 	onRowClick        func(ctx RowEventContext)  // called on row click
 	onCellClick       func(ctx CellEventContext) // called on cell click
@@ -92,6 +100,11 @@ type Table struct {
 	pageSize int
 	page     int
 	scrollY  float32
+
+	// Hidden columns keep their place in the data model: row data, sorting and
+	// cell events still address original column indices, while geometry,
+	// painting and clipboard output skip the hidden ones.
+	hiddenCols map[int]bool
 }
 
 // SortInfo describes a column sort state.
@@ -124,11 +137,80 @@ func NewTable(tree *core.Tree, columns []TableColumn, cfg *Config) *Table {
 		size:        SizeMedium,
 		rowKey:      "id",
 		hoveredRow:  -1,
+		cursorRow:   -1,
 		selected:    make(map[string]bool),
+		hiddenCols:  make(map[int]bool),
 		anchorRow:   -1,
 		multiSelect: true,
 	}
 
+	// Keyboard navigation mirrors mouse selection without stealing the
+	// cross-axis keys from a parent scroller: only Up/Down/Home/End/PageUp/
+	// PageDown are consumed here.
+	tree.SetFocusable(t.id, true)
+	tree.AddHandler(t.id, event.Focus, func(e *event.Event) {
+		t.focused = true
+		t.tree.MarkDirty(t.id)
+	})
+	tree.AddHandler(t.id, event.Blur, func(e *event.Event) {
+		t.focused = false
+		t.tree.MarkDirty(t.id)
+	})
+	tree.AddHandler(t.id, event.KeyDown, func(e *event.Event) {
+		if !targetPhase(e) || len(t.rows) == 0 {
+			return
+		}
+		ctrl := e.Modifiers.Ctrl || e.Modifiers.Super
+		if ctrl {
+			switch e.Key {
+			case event.KeyC:
+				if t.CopySelection() {
+					e.StopPropagation()
+				}
+				return
+			case event.KeyA:
+				if t.selectionEnabled && t.multiSelect {
+					all := make([]int, len(t.rows))
+					for i := range all {
+						all[i] = i
+					}
+					t.SetSelectedRows(all)
+					e.StopPropagation()
+				}
+				return
+			}
+		}
+		start, end := t.visibleSpan()
+		step := end - start
+		if step < 1 {
+			step = 1
+		}
+		switch e.Key {
+		case event.KeyArrowDown:
+			t.moveCursor(1, e.Modifiers.Shift)
+		case event.KeyArrowUp:
+			t.moveCursor(-1, e.Modifiers.Shift)
+		case event.KeyPageDown:
+			t.moveCursor(step, e.Modifiers.Shift)
+		case event.KeyPageUp:
+			t.moveCursor(-step, e.Modifiers.Shift)
+		case event.KeyHome:
+			t.SetCursorRow(0)
+		case event.KeyEnd:
+			t.SetCursorRow(len(t.rows) - 1)
+		case event.KeyEnter:
+			if t.cursorRow >= 0 && t.onRowClick != nil {
+				t.onRowClick(RowEventContext{
+					RowIndex: t.cursorRow, ColIndex: -1,
+					GlobalX: t.Bounds().X, GlobalY: t.Bounds().Y,
+					Modifiers: e.Modifiers, Keyboard: true,
+				})
+			}
+		default:
+			return
+		}
+		e.StopPropagation()
+	})
 	tree.AddHandler(t.id, event.MouseMove, func(e *event.Event) {
 		t.updateHover(e.GlobalY)
 	})
@@ -171,6 +253,49 @@ func NewTable(tree *core.Tree, columns []TableColumn, cfg *Config) *Table {
 func (t *Table) Columns() []TableColumn {
 	return append([]TableColumn(nil), t.columns...)
 }
+
+// SetColumnVisible hides or shows one column without touching the row model.
+// Out-of-range indices are ignored and a no-op does not trigger a repaint.
+func (t *Table) SetColumnVisible(index int, visible bool) {
+	if index < 0 || index >= len(t.columns) {
+		return
+	}
+	if t.hiddenCols == nil {
+		t.hiddenCols = make(map[int]bool)
+	}
+	hidden := !visible
+	if t.hiddenCols[index] == hidden {
+		return
+	}
+	if visible {
+		delete(t.hiddenCols, index)
+	} else {
+		t.hiddenCols[index] = true
+	}
+	t.tree.MarkDirty(t.id)
+}
+
+// IsColumnVisible reports whether the column at an original index is shown.
+func (t *Table) IsColumnVisible(index int) bool {
+	if index < 0 || index >= len(t.columns) {
+		return false
+	}
+	return !t.hiddenCols[index]
+}
+
+// VisibleColumns returns the original indices of the columns currently shown.
+func (t *Table) VisibleColumns() []int { return t.visibleCols() }
+
+func (t *Table) visibleCols() []int {
+	out := make([]int, 0, len(t.columns))
+	for i := range t.columns {
+		if !t.hiddenCols[i] {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 func (t *Table) Rows() [][]string {
 	// Getters detach just like SetRows does; a caller mutating the returned
 	// slice must not silently change the table without a repaint.
@@ -378,6 +503,113 @@ func (t *Table) selectAt(ri int, mods event.Modifiers) {
 
 func (t *Table) HoveredRow() int { return t.hoveredRow }
 
+// CursorRow is the row addressed by keyboard navigation, or -1 when no row
+// has been visited yet.
+func (t *Table) CursorRow() int { return t.cursorRow }
+
+// SetCursorRow moves the keyboard cursor, keeps it visible and, when row
+// selection is enabled, selects that row. Out-of-range indices are clamped.
+func (t *Table) SetCursorRow(ri int) {
+	if len(t.rows) == 0 {
+		t.cursorRow = -1
+		return
+	}
+	ri = clampInt(ri, 0, len(t.rows)-1)
+	t.cursorRow = ri
+	t.revealCursor()
+	if t.selectionEnabled {
+		t.setAnchor(ri)
+		t.applySelection(map[string]bool{t.rowIdentity(ri): true})
+	}
+	t.tree.MarkDirty(t.id)
+}
+
+func (t *Table) moveCursor(delta int, extend bool) {
+	// The first navigation key lands on row 0 rather than stepping past it.
+	if t.cursorRow < 0 {
+		next := 0
+		t.cursorRow = next
+		t.revealCursor()
+		if t.selectionEnabled {
+			t.selectAt(next, event.Modifiers{Shift: extend && t.multiSelect})
+		}
+		t.tree.MarkDirty(t.id)
+		return
+	}
+	next := clampInt(t.cursorRow+delta, 0, len(t.rows)-1)
+	t.cursorRow = next
+	t.revealCursor()
+	if t.selectionEnabled {
+		t.selectAt(next, event.Modifiers{Shift: extend && t.multiSelect})
+	}
+	t.tree.MarkDirty(t.id)
+}
+
+// revealCursor scrolls (or switches page) just enough to show the cursor row.
+func (t *Table) revealCursor() {
+	if t.cursorRow < 0 {
+		return
+	}
+	if t.pageSize > 0 {
+		page := t.cursorRow / t.pageSize
+		if page != t.page {
+			prev := t.page
+			t.page = page
+			if t.onPageChange != nil {
+				t.onPageChange(PageInfo{Current: page, Previous: prev, PageSize: t.pageSize})
+			}
+		}
+		return
+	}
+	start, end := t.visibleSpan()
+	count := end - start
+	if count < 1 {
+		count = 1
+	}
+	switch {
+	case t.cursorRow < start:
+		t.SetScrollY(float32(t.cursorRow) * t.rowHeight)
+	case t.cursorRow >= end:
+		t.SetScrollY(float32(t.cursorRow-count+1) * t.rowHeight)
+	}
+}
+
+// CopySelection writes the selected rows (or the cursor row when there is no
+// selection) to the clipboard as tab-separated values. Returns false when
+// there is nothing to copy or the host did not supply a Platform.
+func (t *Table) CopySelection() bool {
+	if t.config.Platform == nil {
+		return false
+	}
+	rows := t.SelectedRows()
+	if len(rows) == 0 && t.cursorRow >= 0 {
+		rows = []int{t.cursorRow}
+	}
+	if len(rows) == 0 {
+		return false
+	}
+	visible := t.visibleCols()
+	var sb strings.Builder
+	for i, ri := range rows {
+		if i > 0 {
+			sb.WriteByte('\n')
+		}
+		if ri < 0 || ri >= len(t.rows) {
+			continue
+		}
+		for pos, ci := range visible {
+			if pos > 0 {
+				sb.WriteByte('\t')
+			}
+			if ci < len(t.rows[ri]) {
+				sb.WriteString(t.rows[ri][ci])
+			}
+		}
+	}
+	t.config.Platform.SetClipboardText(sb.String())
+	return true
+}
+
 func (t *Table) SetScrollY(y float32) {
 	if y < 0 {
 		y = 0
@@ -450,7 +682,8 @@ func (t *Table) sortAt(gx float32) {
 	widths := t.colWidths()
 	x := t.Bounds().X
 	col := -1
-	for i, w := range widths {
+	for _, i := range t.visibleCols() {
+		w := widths[i]
 		if gx >= x && gx < x+w {
 			col = i
 			break
@@ -545,6 +778,9 @@ func (t *Table) syncSelection() {
 	} else if t.anchorRow >= len(t.rows) {
 		t.anchorRow = len(t.rows) - 1
 	}
+	if t.cursorRow >= len(t.rows) {
+		t.cursorRow = len(t.rows) - 1
+	}
 	t.tree.MarkDirty(t.id)
 }
 
@@ -567,7 +803,9 @@ func (t *Table) rowAt(gx, gy float32) (int, int) {
 	colIdx := -1
 	rx := gx - bounds.X
 	cx := float32(0)
-	for ci, cw := range t.colWidths() {
+	widths := t.colWidths()
+	for _, ci := range t.visibleCols() {
+		cw := widths[ci]
 		if rx >= cx && rx < cx+cw {
 			colIdx = ci
 			break
@@ -589,6 +827,10 @@ func (t *Table) handleClick(gx, gy float32, mods event.Modifiers) {
 	if rowIdx < 0 {
 		return
 	}
+	// Keep the keyboard cursor in sync with the mouse so Enter / arrow keys
+	// continue from the last clicked row.
+	t.tree.SetFocused(t.id, true)
+	t.cursorRow = rowIdx
 	if t.selectionEnabled {
 		t.selectAt(rowIdx, mods)
 	}
@@ -624,13 +866,53 @@ func (t *Table) updateHover(globalY float32) {
 	}
 }
 
+// tableCellText computes the text origin and the width the shaper may use
+// for one cell. cfg.SpaceMD (16px) is a page-level spacing token: applying it
+// verbatim to a 48px column leaves only 16px of text space, which is why
+// narrow fixed columns looked truncated on high-DPI displays. Cap the inset
+// at a quarter of the column so wide columns keep their original geometry
+// while narrow ones retain most of their width.
+//
+// Note: glyph advances are logical pixels at every DPI (the font engine
+// divides physical metrics by the DPI scale), so this is a spacing issue,
+// not a DPI unit mismatch.
+func tableCellText(cfg *Config, cx, colWidth, textWidth float32, align TableColumnAlign) (tx, maxW float32) {
+	inset := cfg.SpaceMD
+	if inset > colWidth/4 {
+		inset = colWidth / 4
+	}
+	if inset < 1 {
+		inset = 1
+	}
+	maxW = colWidth - inset*2
+	if maxW < 1 {
+		maxW = 1
+	}
+	switch align {
+	case TableAlignCenter:
+		tx = cx + (colWidth-textWidth)/2
+	case TableAlignRight:
+		tx = cx + colWidth - textWidth - inset
+	default:
+		tx = cx + inset
+	}
+	// A label wider than its column is truncated to maxW, so starting it at
+	// the untruncated centre/right origin would spill into the previous
+	// column. Keep the origin inside the inset box.
+	if tx < cx+inset {
+		tx = cx + inset
+	}
+	return tx, maxW
+}
+
 func (t *Table) colWidths() []float32 {
-	numCols := len(t.columns)
-	widths := make([]float32, numCols)
+	widths := make([]float32, len(t.columns))
 	bounds := t.Bounds()
+	visible := t.visibleCols()
 	totalFixed := float32(0)
 	autoCount := 0
-	for i, col := range t.columns {
+	for _, i := range visible {
+		col := t.columns[i]
 		if col.Width > 0 {
 			widths[i] = col.Width
 			totalFixed += col.Width
@@ -643,12 +925,14 @@ func (t *Table) colWidths() []float32 {
 		if autoW < 40 {
 			autoW = 40
 		}
-		for i, col := range t.columns {
-			if col.Width <= 0 {
+		for _, i := range visible {
+			if t.columns[i].Width <= 0 {
 				widths[i] = autoW
 			}
 		}
 	}
+	// Hidden columns stay at width 0 so callers can index by the original
+	// column index without a second mapping table.
 	return widths
 }
 
@@ -659,6 +943,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 	}
 	cfg := t.config
 	colWidths := t.colWidths()
+	visible := t.visibleCols()
 	totalH := t.TotalHeight()
 	if totalH > bounds.Height {
 		totalH = bounds.Height
@@ -698,22 +983,17 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 	// Header text
 	headerTextColor := cfg.TextSecondaryColor
 	cx := bounds.X
-	for i, col := range t.columns {
+	for pos, i := range visible {
+		col := t.columns[i]
 		if cfg.TextRenderer != nil {
 			lh := cfg.TextRenderer.LineHeight(cfg.FontSizeSm)
 			tw := cfg.TextRenderer.MeasureText(col.Title, cfg.FontSizeSm)
-			tx := cx + cfg.SpaceMD
-			switch col.Align {
-			case TableAlignCenter:
-				tx = cx + (colWidths[i]-tw)/2
-			case TableAlignRight:
-				tx = cx + colWidths[i] - tw - cfg.SpaceMD
-			}
-			emitText(cfg, buf, col.Title, tx, bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, colWidths[i]-cfg.SpaceMD*2, headerTextColor, 1, tableTextZ)
+			tx, maxW := tableCellText(cfg, cx, colWidths[i], tw, col.Align)
+			emitText(cfg, buf, col.Title, tx, bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, maxW, headerTextColor, 1, tableTextZ)
 		}
 
 		// Vertical column divider in header (bordered mode)
-		if t.bordered && i < len(t.columns)-1 {
+		if t.bordered && pos < len(visible)-1 {
 			buf.DrawRect(render.RectCmd{
 				Bounds:    uimath.NewRect(cx+colWidths[i]-0.5, bounds.Y+8, 1, t.headerH-16),
 				FillColor: hairline,
@@ -759,40 +1039,44 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 			}, 2, 1)
 		}
 
+		// Keyboard cursor: a focus ring distinct from the selection tint, so
+		// navigation is visible even when the host disabled row selection.
+		if t.focused && ri == t.cursorRow && !t.isSelected(ri) {
+			buf.DrawRect(render.RectCmd{
+				Bounds:      uimath.NewRect(bounds.X+1, ry+1, bounds.Width-2, t.rowHeight-2),
+				BorderColor: cfg.FocusBorderColor,
+				BorderWidth: 1,
+			}, 2, 1)
+		}
+
 		// Row bottom divider
 		buf.DrawRect(render.RectCmd{
 			Bounds:    uimath.NewRect(bounds.X, ry+t.rowHeight-1, bounds.Width, 1),
 			FillColor: hairline,
 		}, 2, 1)
 
-		// Cell text
+		// Cell text. Iterate visible column indices so a hidden column does
+		// not shift the remaining cells into the wrong geometry.
 		cx = bounds.X
-		for ci, cell := range row {
-			if ci >= len(t.columns) {
-				break
-			}
+		for pos, ci := range visible {
 			col := t.columns[ci]
-			if cfg.TextRenderer != nil {
+			cw := colWidths[ci]
+			if ci < len(row) && cfg.TextRenderer != nil {
+				cell := row[ci]
 				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
 				tw := cfg.TextRenderer.MeasureText(cell, cfg.FontSize)
-				tx := cx + cfg.SpaceMD
-				switch col.Align {
-				case TableAlignCenter:
-					tx = cx + (colWidths[ci]-tw)/2
-				case TableAlignRight:
-					tx = cx + colWidths[ci] - tw - cfg.SpaceMD
-				}
-				emitText(cfg, buf, cell, tx, ry+(t.rowHeight-lh)/2, cfg.FontSize, colWidths[ci]-cfg.SpaceMD*2, cfg.TextColor, 1, tableTextZ)
+				tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align)
+				emitText(cfg, buf, cell, tx, ry+(t.rowHeight-lh)/2, cfg.FontSize, maxW, cfg.TextColor, 1, tableTextZ)
 			}
 
 			// Vertical column divider (bordered mode)
-			if t.bordered && ci < len(t.columns)-1 {
+			if t.bordered && pos < len(visible)-1 {
 				buf.DrawRect(render.RectCmd{
-					Bounds:    uimath.NewRect(cx+colWidths[ci]-0.5, ry, 1, t.rowHeight),
+					Bounds:    uimath.NewRect(cx+cw-0.5, ry, 1, t.rowHeight),
 					FillColor: hairline,
 				}, 2, 1)
 			}
-			cx += colWidths[ci]
+			cx += cw
 		}
 	}
 }

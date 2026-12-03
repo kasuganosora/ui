@@ -36,6 +36,7 @@ var nav = []struct{ value, section string }{
 	{"table", "sec-table"},
 	{"hexview", "sec-hexview"},
 	{"plaintextview", "sec-plaintextview"},
+	{"declarative", "sec-declarative"},
 	{"list", "sec-list"},
 	{"card", "sec-card"},
 	{"statistic", "sec-statistic"},
@@ -648,6 +649,7 @@ const demoHTML = `
 				<list-item value="table" group="数据展示">Table 表格</list-item>
 				<list-item value="hexview" group="数据展示">HexView 十六进制</list-item>
 				<list-item value="plaintextview" group="数据展示">PlainTextView 长文本</list-item>
+				<list-item value="declarative" group="数据展示">声明式标签</list-item>
 				<list-item value="list" group="数据展示">List 列表</list-item>
 				<list-item value="card" group="数据展示">Card 卡片</list-item>
 				<list-item value="statistic" group="数据展示">Statistic 统计</list-item>
@@ -890,6 +892,27 @@ const demoHTML = `
 				<h2 class="section-title">PlainTextView 长文本视图</h2>
 				<span class="section-desc">只读、逐行原样展示、带行号，只绘制可见行，支持滚轮与横向滚动。</span>
 				<div class="demo-card"><div id="demo-plaintextview"></div></div>
+			</div>
+
+			<!-- ===== Declarative widget tags ===== -->
+			<div id="sec-declarative">
+				<h2 class="section-title">声明式标签</h2>
+				<span class="section-desc">六个控件直接由 HTML 声明，无需在 Go 代码里逐个 New；同时演示属性写法与标签体写法。</span>
+				<div class="demo-card">
+					<span class="demo-label">Descriptions（标签体覆盖 items 属性）</span>
+					<descriptions id="dec-desc" title="会话信息" columns="2" items="Old: value"
+						style="height:120px">Host: example.com; Status: 200 OK; Method: GET</descriptions>
+					<span class="demo-label">MenuBar</span>
+					<menubar id="dec-mb" items="File, Edit, View, Help" style="height:32px"/>
+					<span class="demo-label">RangeInput</span>
+					<rangeinput id="dec-ri" min="0" max="100" low="20" high="75" step="5" style="height:40px"/>
+					<span class="demo-label">TimePicker</span>
+					<timepicker id="dec-tp" value="09:41:30" seconds style="height:40px"/>
+					<span class="demo-label">VirtualGrid（默认占位格）</span>
+					<virtualgrid id="dec-vg" cols="4" rows="20" cell-width="90" cell-height="36" gap="6" style="height:120px"/>
+					<span class="demo-label">VirtualList（默认条纹行渲染器）</span>
+					<virtuallist id="dec-vl" count="60" item-height="28" style="height:120px"/>
+				</div>
 			</div>
 
 			<!-- ===== List ===== -->

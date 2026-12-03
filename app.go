@@ -866,7 +866,7 @@ func layoutContentArea(tree *core.Tree, content widget.Widget, x, y, w, h float3
 	// Calculate total content height
 	totalH := pad
 	for _, child := range visible {
-		totalH += sectionHeight(child) + gap
+		totalH += sectionHeight(tree, child) + gap
 	}
 	totalH += pad
 
@@ -881,7 +881,7 @@ func layoutContentArea(tree *core.Tree, content widget.Widget, x, y, w, h float3
 
 	cy := y + pad - scrollY
 	for _, child := range visible {
-		sh := sectionHeight(child)
+		sh := sectionHeight(tree, child)
 		tree.SetLayout(child.ElementID(), core.LayoutResult{
 			Bounds: uimath.NewRect(cx, cy, cw, sh),
 		})
@@ -891,20 +891,30 @@ func layoutContentArea(tree *core.Tree, content widget.Widget, x, y, w, h float3
 }
 
 // sectionHeight estimates the height of a section div (h2 + desc + demo-card with children).
-func sectionHeight(section widget.Widget) float32 {
+func sectionHeight(tree *core.Tree, section widget.Widget) float32 {
 	children := section.Children()
 	if len(children) == 0 {
 		return 36
 	}
 	h := float32(0)
 	for _, child := range children {
-		h += itemHeight(child) + 8
+		h += itemHeight(tree, child) + 8
 	}
 	return h
 }
 
 // itemHeight estimates height for individual items within a section.
-func itemHeight(child widget.Widget) float32 {
+func itemHeight(tree *core.Tree, child widget.Widget) float32 {
+	// An author-declared CSS height wins over the type heuristic. Without
+	// this, every tag lacking a dedicated case below falls back to 36px and
+	// e.g. <descriptions style="height:96px"/> renders only its title.
+	if el := tree.Get(child.ElementID()); el != nil {
+		if v, ok := el.Property(cssExplicitHeightKey); ok {
+			if h, ok := v.(float32); ok && h > 0 {
+				return h
+			}
+		}
+	}
 	switch v := child.(type) {
 	case *widget.TextArea:
 		return 100
@@ -920,7 +930,7 @@ func itemHeight(child widget.Widget) float32 {
 		// Panel has a 40px title header + content below
 		h := float32(40 + 12) // header + padding
 		for _, c := range v.Children() {
-			h += itemHeight(c) + 8
+			h += itemHeight(tree, c) + 8
 		}
 		return h
 	case *widget.Menu:
@@ -962,7 +972,7 @@ func itemHeight(child widget.Widget) float32 {
 		}
 		h := headerH + pad*2 // header + top/bottom padding
 		for _, c := range v.Children() {
-			h += itemHeight(c) + 8
+			h += itemHeight(tree, c) + 8
 		}
 		if h < 100 {
 			h = 100
@@ -982,7 +992,7 @@ func itemHeight(child widget.Widget) float32 {
 	if len(children) > 0 {
 		h := float32(16) // padding
 		for _, c := range children {
-			h += itemHeight(c) + 8
+			h += itemHeight(tree, c) + 8
 		}
 		return h + 16
 	}
@@ -997,7 +1007,7 @@ func layoutSection(tree *core.Tree, section widget.Widget, x, y, w, h float32) {
 	}
 	cy := y
 	for _, child := range children {
-		ih := itemHeight(child)
+		ih := itemHeight(tree, child)
 		tree.SetLayout(child.ElementID(), core.LayoutResult{
 			Bounds: uimath.NewRect(x, cy, w, ih),
 		})
@@ -1017,7 +1027,7 @@ func layoutSectionContent(tree *core.Tree, parent widget.Widget, x, y, w, h floa
 	}
 	cy := y
 	for _, child := range children {
-		ih := itemHeight(child)
+		ih := itemHeight(tree, child)
 		tree.SetLayout(child.ElementID(), core.LayoutResult{
 			Bounds: uimath.NewRect(x, cy, w, ih),
 		})

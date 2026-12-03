@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -42,6 +43,15 @@ type textHit struct {
 	line, start, end int
 }
 
+// PlainTextSpan colours a run of one line. Start/End are half-open rune
+// columns, matching TextPosition, so a multi-byte payload cannot split a
+// glyph. The widget clamps out-of-range spans and ignores empty ones.
+type PlainTextSpan struct {
+	Start int
+	End   int
+	Color uimath.Color
+}
+
 // plainTextZ is one above the highest fill inside PlainTextView (gutter z=1).
 const plainTextZ int32 = 2
 
@@ -78,6 +88,11 @@ type PlainTextView struct {
 	findHits    []textHit
 	findIndex   int
 	onFindMatch func(index, count int)
+
+	// Optional syntax colouring. The widget owns no grammar: hosts supply a
+	// callback that returns coloured runs for one line. It is invoked only for
+	// lines that are actually painted.
+	highlighter func(line int, text string) []PlainTextSpan
 }
 
 // NewPlainTextView creates an empty read-only text surface.
@@ -223,9 +238,18 @@ func (t *PlainTextView) SetShowLineNumbers(v bool) {
 }
 func (t *PlainTextView) ShowLineNumbers() bool    { return t.showLineNumbers }
 func (t *PlainTextView) OnLineClick(fn func(int)) { t.onLineClick = fn }
-func (t *PlainTextView) ScrollY() float32         { return t.scrollY }
-func (t *PlainTextView) ScrollX() float32         { return t.scrollX }
-func (t *PlainTextView) TotalHeight() float32     { return float32(len(t.lines)) * t.lineH }
+
+// SetHighlighter installs a per-line colouring callback, or disables
+// highlighting when fn is nil. Unlike word wrapping, this does not change the
+// line model: selection, find hits and pointer hit testing still address the
+// original logical lines and rune columns.
+func (t *PlainTextView) SetHighlighter(fn func(line int, text string) []PlainTextSpan) {
+	t.highlighter = fn
+	t.tree.MarkDirty(t.id)
+}
+func (t *PlainTextView) ScrollY() float32     { return t.scrollY }
+func (t *PlainTextView) ScrollX() float32     { return t.scrollX }
+func (t *PlainTextView) TotalHeight() float32 { return float32(len(t.lines)) * t.lineH }
 
 // PreferredHeight is the viewport height AutoLayout should reserve. The full
 // payload can be thousands of lines tall; the widget scrolls inside a fixed
@@ -724,6 +748,53 @@ func (t *PlainTextView) paintHighlights(buf *render.CommandBuffer, cfg *Config, 
 	}
 }
 
+// emitHighlighted paints one line as a sequence of coloured runs. Segments
+// are emitted with the same zero-tracking helper as the unhighlighted path,
+// so their x offsets line up exactly with selection and find highlights.
+func (t *PlainTextView) emitHighlighted(buf *render.CommandBuffer, cfg *Config, li int, line string, x, y, size float32) {
+	runes := []rune(line)
+	spans := t.highlighter(li, line)
+	clean := make([]PlainTextSpan, 0, len(spans))
+	for _, s := range spans {
+		if s.Start < 0 {
+			s.Start = 0
+		}
+		if s.End > len(runes) {
+			s.End = len(runes)
+		}
+		if s.Start >= s.End {
+			continue
+		}
+		clean = append(clean, s)
+	}
+	if len(clean) == 0 {
+		emitTextExact(cfg, buf, line, x, y, size, 0, cfg.TextColor, 1, plainTextZ)
+		return
+	}
+	sort.SliceStable(clean, func(a, b int) bool { return clean[a].Start < clean[b].Start })
+
+	cursor := 0
+	for _, s := range clean {
+		if s.End <= cursor {
+			continue // overlapping spans: the earlier one wins
+		}
+		if s.Start < cursor {
+			s.Start = cursor
+		}
+		if s.Start > cursor {
+			emitTextExact(cfg, buf, string(runes[cursor:s.Start]),
+				x+t.columnOffset(runes, cursor), y, size, 0, cfg.TextColor, 1, plainTextZ)
+		}
+		emitTextExact(cfg, buf, string(runes[s.Start:s.End]),
+			x+t.columnOffset(runes, s.Start), y, size, 0, s.Color, 1, plainTextZ)
+		cursor = s.End
+	}
+	if cursor < len(runes) {
+		emitTextExact(cfg, buf, string(runes[cursor:]),
+			x+t.columnOffset(runes, cursor), y, size, 0, cfg.TextColor, 1, plainTextZ)
+	}
+}
+
 func (t *PlainTextView) Draw(buf *render.CommandBuffer) {
 	b := t.Bounds()
 	if b.IsEmpty() {
@@ -777,8 +848,13 @@ func (t *PlainTextView) Draw(buf *render.CommandBuffer) {
 			// are clipped to the viewport, with horizontal scrolling available.
 			// Zero tracking keeps the drawn width equal to measureLongest(), so
 			// maxScrollX() can actually reach the end of a 1200-byte line.
-			emitTextExact(cfg, buf, t.lines[i], textX, y+(t.lineH-lh)/2,
-				size, 0, cfg.TextColor, 1, plainTextZ)
+			baseline := y + (t.lineH-lh)/2
+			if t.highlighter == nil {
+				emitTextExact(cfg, buf, t.lines[i], textX, baseline,
+					size, 0, cfg.TextColor, 1, plainTextZ)
+			} else {
+				t.emitHighlighted(buf, cfg, i, t.lines[i], textX, baseline, size)
+			}
 		}
 	}
 	buf.PopClip()

@@ -20,17 +20,22 @@ const (
 // is only used for hit testing, never for painting.
 const splitterHitPad float32 = 6
 
+// splitterKeyStep is the fraction of the pane an arrow key moves the divider
+// by. Shift multiplies it by 5 for coarse adjustment.
+const splitterKeyStep float32 = 0.02
+
 // Splitter divides space into two resizable panels.
 type Splitter struct {
 	Base
-	direction SplitterDirection
-	ratio     float32 // 0-1 split position
-	minRatio  float32
-	maxRatio  float32
-	barSize   float32
-	dragging  bool
-	first     Widget
-	second    Widget
+	direction  SplitterDirection
+	ratio      float32 // 0-1 split position
+	minRatio   float32
+	maxRatio   float32
+	barSize    float32
+	dragging   bool
+	first      Widget
+	second     Widget
+	resetRatio float32 // Home / double-click restores this split
 
 	onRatioChange func(float32)
 }
@@ -40,12 +45,66 @@ func NewSplitter(tree *core.Tree, cfg *Config) *Splitter {
 		cfg = DefaultConfig()
 	}
 	s := &Splitter{
-		Base:     NewBase(tree, core.TypeCustom, cfg),
-		ratio:    0.5,
-		minRatio: 0.1,
-		maxRatio: 0.9,
-		barSize:  4,
+		Base:       NewBase(tree, core.TypeCustom, cfg),
+		ratio:      0.5,
+		minRatio:   0.1,
+		maxRatio:   0.9,
+		barSize:    4,
+		resetRatio: 0.5,
 	}
+	// Keyboard adjustment makes the divider reachable without a pointer, and
+	// keeps the same OnRatioChange notification as dragging so hosts do not
+	// need a second code path. bindArrows cannot expose Shift, so this widget
+	// owns its KeyDown handler directly.
+	tree.SetFocusable(s.id, true)
+	tree.AddHandler(s.id, event.KeyDown, func(e *event.Event) {
+		if !targetPhase(e) {
+			return
+		}
+		if e.Key == event.KeyHome {
+			if s.ResetRatio() {
+				e.StopPropagation()
+			}
+			return
+		}
+		dir := 0
+		switch e.Key {
+		case event.KeyArrowLeft:
+			if s.direction == SplitterHorizontal {
+				dir = -1
+			}
+		case event.KeyArrowRight:
+			if s.direction == SplitterHorizontal {
+				dir = 1
+			}
+		case event.KeyArrowUp:
+			if s.direction == SplitterVertical {
+				dir = -1
+			}
+		case event.KeyArrowDown:
+			if s.direction == SplitterVertical {
+				dir = 1
+			}
+		}
+		if dir == 0 {
+			return
+		}
+		step := splitterKeyStep
+		if e.Modifiers.Shift {
+			step *= 5
+		}
+		if s.nudgeRatio(dir, step) {
+			e.StopPropagation()
+		}
+	})
+	tree.AddHandler(s.id, event.MouseDoubleClick, func(e *event.Event) {
+		if !targetPhase(e) || e.Button != event.MouseButtonLeft || !s.hitsBar(e.GlobalX, e.GlobalY) {
+			return
+		}
+		if s.ResetRatio() {
+			e.StopPropagation()
+		}
+	})
 	tree.AddHandler(s.id, event.MouseDown, func(e *event.Event) {
 		// Only the bar starts a drag. Previously a click anywhere inside the
 		// splitter moved the divider on the next MouseMove, which made child
@@ -54,6 +113,7 @@ func NewSplitter(tree *core.Tree, cfg *Config) *Splitter {
 			return
 		}
 		s.dragging = true
+		s.tree.SetFocused(s.id, true)
 		s.tree.MarkDirty(s.id)
 	})
 	tree.AddHandler(s.id, event.MouseUp, func(e *event.Event) {
@@ -102,16 +162,48 @@ func (s *Splitter) Dragging() bool               { return s.dragging }
 // SetRatio moves the divider programmatically and notifies the host.
 func (s *Splitter) SetRatio(r float32) { s.setRatio(clampF(r, s.minRatio, s.maxRatio)) }
 
-func (s *Splitter) setRatio(r float32) {
+// SetResetRatio sets the split that Home and a double-click on the bar
+// restore. It does not move the divider; call ResetRatio for that.
+func (s *Splitter) SetResetRatio(r float32) {
+	s.resetRatio = clampF(r, s.minRatio, s.maxRatio)
+}
+
+// ResetRatio restores the configured split. It reports whether the ratio
+// actually changed, so callers can decide whether to swallow the event.
+func (s *Splitter) ResetRatio() bool { return s.setRatio(s.resetRatio) }
+
+// ResetRatioValue is the split restored by ResetRatio.
+func (s *Splitter) ResetRatioValue() float32 { return s.resetRatio }
+
+// NudgeRatio moves the divider by one keyboard step in the given direction.
+// It is also the programmatic equivalent of an arrow key press.
+func (s *Splitter) NudgeRatio(dir int) bool { return s.nudgeRatio(dir, splitterKeyStep) }
+
+func (s *Splitter) nudgeRatio(dir int, step float32) bool {
+	if dir == 0 {
+		return false
+	}
+	if dir < 0 {
+		dir = -1
+	} else {
+		dir = 1
+	}
+	return s.setRatio(s.ratio + float32(dir)*step)
+}
+
+// setRatio reports whether a change was applied. A no-op must not fire
+// OnRatioChange or mark the tree dirty.
+func (s *Splitter) setRatio(r float32) bool {
 	r = clampF(r, s.minRatio, s.maxRatio)
 	if r == s.ratio {
-		return
+		return false
 	}
 	s.ratio = r
 	s.tree.MarkDirty(s.id)
 	if s.onRatioChange != nil {
 		s.onRatioChange(r)
 	}
+	return true
 }
 
 func (s *Splitter) SetMinRatio(r float32) {

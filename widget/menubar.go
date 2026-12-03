@@ -82,6 +82,7 @@ func NewMenuBar(tree *core.Tree, cfg *Config) *MenuBar {
 }
 
 func (mb *MenuBar) Items() []MenuBarItem { return mb.items }
+func (mb *MenuBar) Height() float32      { return mb.height }
 func (mb *MenuBar) SetHeight(h float32)  { mb.height = h }
 func (mb *MenuBar) IsOpen() bool         { return mb.open }
 

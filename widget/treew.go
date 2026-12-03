@@ -31,6 +31,14 @@ type Tree struct {
 	cursor     int
 	selected   string
 	dragKey    string
+
+	// Optional multi-selection. When disabled the tree keeps its original
+	// single-selection behaviour; when enabled, Ctrl toggles and Shift
+	// extends from an anchor, and every change is reported to the host.
+	multiSelect       bool
+	selectedKeys      map[string]bool
+	anchorKey         string
+	onSelectionChange func([]string)
 }
 
 func NewTree(tree *core.Tree, cfg *Config) *Tree {
@@ -38,17 +46,31 @@ func NewTree(tree *core.Tree, cfg *Config) *Tree {
 		cfg = DefaultConfig()
 	}
 	tr := &Tree{
-		Base:       NewBase(tree, core.TypeCustom, cfg),
-		indent:     20,
-		itemHeight: 32,
-		cursor:     -1,
+		Base:         NewBase(tree, core.TypeCustom, cfg),
+		indent:       20,
+		itemHeight:   32,
+		cursor:       -1,
+		selectedKeys: make(map[string]bool),
 	}
-	bindArrows(tree, tr.id, func(k event.Key) bool {
-		if k == event.KeyEscape {
-			return false
+	// A custom key handler (instead of bindArrows) exposes the modifiers
+	// needed for Shift-range selection; the key set stays the same.
+	tree.SetFocusable(tr.id, true)
+	tree.AddHandler(tr.id, event.KeyDown, func(e *event.Event) {
+		if e.Phase == event.PhaseCapture || e.Key == event.KeyEscape {
+			return
 		}
-		tr.onKey(k)
-		return true
+		switch e.Key {
+		case event.KeyArrowLeft, event.KeyArrowRight, event.KeyArrowUp, event.KeyArrowDown,
+			event.KeyEnter, event.KeySpace, event.KeyHome, event.KeyEnd:
+			if tr.onKey(e.Key, e.Modifiers) {
+				e.StopPropagation()
+			}
+		case event.KeyA:
+			if tr.multiSelect && (e.Modifiers.Ctrl || e.Modifiers.Super) {
+				tr.SelectAll()
+				e.StopPropagation()
+			}
+		}
 	})
 	tree.AddHandler(tr.id, event.MouseDown, func(e *event.Event) {
 		if e.Button != event.MouseButtonLeft {
@@ -95,9 +117,97 @@ func NewTree(tree *core.Tree, cfg *Config) *Tree {
 			tr.tree.MarkDirty(tr.id)
 			return
 		}
-		tr.selectNode(n)
+		tr.pickNode(n, e.Modifiers)
 	})
 	return tr
+}
+
+// pickNode applies the mouse selection policy. Single-select mode is the
+// original behaviour; multi-select adds Ctrl toggle and Shift range.
+func (t *Tree) pickNode(n *TreeNode, mods event.Modifiers) {
+	if !t.multiSelect {
+		t.selectNode(n)
+		return
+	}
+	mods.Ctrl = mods.Ctrl || mods.Super
+	flat := t.flat()
+	idx := -1
+	for i, x := range flat {
+		if x.Key == n.Key {
+			idx = i
+			break
+		}
+	}
+	switch {
+	case mods.Ctrl:
+		next := make(map[string]bool, len(t.selectedKeys))
+		for k := range t.selectedKeys {
+			next[k] = true
+		}
+		if next[n.Key] {
+			delete(next, n.Key)
+		} else {
+			next[n.Key] = true
+		}
+		t.anchorKey = n.Key
+		t.applyKeys(next, n.Key)
+	case mods.Shift && t.anchorKey != "":
+		anchor := -1
+		for i, x := range flat {
+			if x.Key == t.anchorKey {
+				anchor = i
+				break
+			}
+		}
+		if anchor < 0 || idx < 0 {
+			t.applyKeys(map[string]bool{n.Key: true}, n.Key)
+			break
+		}
+		lo, hi := anchor, idx
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		next := make(map[string]bool)
+		for i := lo; i <= hi; i++ {
+			next[flat[i].Key] = true
+		}
+		t.applyKeys(next, flat[hi].Key)
+	default:
+		t.anchorKey = n.Key
+		t.applyKeys(map[string]bool{n.Key: true}, n.Key)
+	}
+	t.cursor = idx
+	t.tree.MarkDirty(t.id)
+	if t.onSelect != nil {
+		t.onSelect(n)
+	}
+}
+
+// applyKeys writes a multi-selection to the node flags and notifies the host.
+func (t *Tree) applyKeys(keys map[string]bool, primary string) {
+	t.selectedKeys = make(map[string]bool, len(keys))
+	for k, v := range keys {
+		if v {
+			t.selectedKeys[k] = true
+		}
+	}
+	for _, n := range t.allNodes() {
+		n.Selected = t.selectedKeys[n.Key]
+	}
+	t.selected = primary
+	if primary == "" {
+		t.selected = ""
+		for _, n := range t.flat() {
+			if t.selectedKeys[n.Key] {
+				t.selected = n.Key
+				break
+			}
+		}
+	}
+	t.tree.MarkDirty(t.id)
+	if t.onSelectionChange != nil {
+		t.onSelectionChange(t.SelectedKeys())
+	}
 }
 
 func nodeDepth(nodes []*TreeNode, target *TreeNode, depth int) int {
@@ -122,9 +232,15 @@ func (t *Tree) selectNode(n *TreeNode) {
 	}
 	t.selected = n.Key
 	n.Selected = true
+	// Keep SelectedKeys() truthful in single-select mode too.
+	t.selectedKeys = map[string]bool{n.Key: true}
+	t.anchorKey = n.Key
 	t.tree.MarkDirty(t.id)
 	if t.onSelect != nil {
 		t.onSelect(n)
+	}
+	if t.onSelectionChange != nil {
+		t.onSelectionChange([]string{n.Key})
 	}
 }
 
@@ -184,6 +300,21 @@ func (t *Tree) swapIn(nodes []*TreeNode, a, b *TreeNode) bool {
 
 func (t *Tree) SelectedKey() string { return t.selected }
 
+// allNodes walks the whole tree, including collapsed branches, so a
+// selection can survive collapsing a parent without losing its keys.
+func (t *Tree) allNodes() []*TreeNode {
+	var out []*TreeNode
+	var walk func([]*TreeNode)
+	walk = func(nodes []*TreeNode) {
+		for _, n := range nodes {
+			out = append(out, n)
+			walk(n.Children)
+		}
+	}
+	walk(t.roots)
+	return out
+}
+
 func (t *Tree) flat() []*TreeNode {
 	var out []*TreeNode
 	var walk func([]*TreeNode)
@@ -199,35 +330,93 @@ func (t *Tree) flat() []*TreeNode {
 	return out
 }
 
-func (t *Tree) onKey(k event.Key) {
+func (t *Tree) onKey(k event.Key, mods event.Modifiers) bool {
 	nodes := t.flat()
 	if len(nodes) == 0 {
-		return
+		return true
 	}
+	ctrl := mods.Ctrl || mods.Super
 	switch k {
-	case event.KeyArrowDown:
-		t.cursor++
+	case event.KeyArrowDown, event.KeyArrowUp, event.KeyHome, event.KeyEnd:
+		switch k {
+		case event.KeyArrowDown:
+			t.cursor++
+		case event.KeyArrowUp:
+			if t.cursor < 0 {
+				t.cursor = 0
+			} else if t.cursor > 0 {
+				t.cursor--
+			}
+		case event.KeyHome:
+			t.cursor = 0
+		case event.KeyEnd:
+			t.cursor = len(nodes) - 1
+		}
+		if t.cursor < 0 {
+			t.cursor = 0
+		}
 		if t.cursor >= len(nodes) {
 			t.cursor = len(nodes) - 1
 		}
-	case event.KeyArrowUp:
-		if t.cursor < 0 {
-			t.cursor = 0
-		} else if t.cursor > 0 {
-			t.cursor--
+		if t.multiSelect && !ctrl {
+			cur := nodes[t.cursor]
+			if mods.Shift && t.anchorKey != "" {
+				anchor := -1
+				for i, n := range nodes {
+					if n.Key == t.anchorKey {
+						anchor = i
+						break
+					}
+				}
+				if anchor >= 0 {
+					lo, hi := anchor, t.cursor
+					if lo > hi {
+						lo, hi = hi, lo
+					}
+					next := make(map[string]bool)
+					for i := lo; i <= hi; i++ {
+						next[nodes[i].Key] = true
+					}
+					t.applyKeys(next, cur.Key)
+					break
+				}
+			}
+			t.anchorKey = cur.Key
+			t.applyKeys(map[string]bool{cur.Key: true}, cur.Key)
+			if t.onSelect != nil {
+				t.onSelect(cur)
+			}
 		}
 	case event.KeyEnter:
 		if t.cursor < 0 {
 			t.cursor = 0
 		}
-		if t.cursor >= 0 && t.cursor < len(nodes) {
-			for _, n := range t.flat() {
-				n.Selected = false
+		if t.cursor < len(nodes) {
+			cur := nodes[t.cursor]
+			if t.multiSelect && ctrl {
+				next := make(map[string]bool, len(t.selectedKeys))
+				for key := range t.selectedKeys {
+					next[key] = true
+				}
+				if next[cur.Key] {
+					delete(next, cur.Key)
+				} else {
+					next[cur.Key] = true
+				}
+				t.anchorKey = cur.Key
+				t.applyKeys(next, cur.Key)
+			} else if t.multiSelect {
+				t.anchorKey = cur.Key
+				t.applyKeys(map[string]bool{cur.Key: true}, cur.Key)
+			} else {
+				for _, n := range t.allNodes() {
+					n.Selected = false
+				}
+				t.selected = cur.Key
+				cur.Selected = true
 			}
-			t.selected = nodes[t.cursor].Key
-			nodes[t.cursor].Selected = true
 			if t.onSelect != nil {
-				t.onSelect(nodes[t.cursor])
+				t.onSelect(cur)
 			}
 		}
 	case event.KeyArrowRight:
@@ -250,6 +439,8 @@ func (t *Tree) onKey(k event.Key) {
 			nodes[t.cursor].Checked = !nodes[t.cursor].Checked
 		}
 	}
+	t.tree.MarkDirty(t.id)
+	return true
 }
 
 func (t *Tree) Roots() []*TreeNode          { return append([]*TreeNode(nil), t.roots...) }
@@ -258,15 +449,91 @@ func (t *Tree) SetItemHeight(h float32)     { t.itemHeight = h }
 func (t *Tree) OnSelect(fn func(*TreeNode)) { t.onSelect = fn }
 func (t *Tree) OnExpand(fn func(*TreeNode)) { t.onExpand = fn }
 
+// SetMultiSelect enables Ctrl/Shift selection. Disabling it collapses the
+// selection back to the primary key so the widget returns to its original
+// single-selection contract.
+func (t *Tree) SetMultiSelect(v bool) {
+	if t.multiSelect == v {
+		return
+	}
+	t.multiSelect = v
+	if !v && len(t.selectedKeys) > 1 {
+		t.applyKeys(map[string]bool{t.selected: true}, t.selected)
+	}
+}
+
+func (t *Tree) MultiSelect() bool { return t.multiSelect }
+
+// OnSelectionChange reports the selected keys in document order after every
+// change made through the widget.
+func (t *Tree) OnSelectionChange(fn func([]string)) { t.onSelectionChange = fn }
+
+// SelectedKeys returns the selected keys in document order.
+func (t *Tree) SelectedKeys() []string {
+	if len(t.selectedKeys) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(t.selectedKeys))
+	for _, n := range t.allNodes() {
+		if t.selectedKeys[n.Key] {
+			out = append(out, n.Key)
+		}
+	}
+	return out
+}
+
+// SetSelectedKeys replaces the selection. Unknown keys are ignored.
+func (t *Tree) SetSelectedKeys(keys []string) {
+	valid := make(map[string]bool, len(t.allNodes()))
+	for _, n := range t.allNodes() {
+		valid[n.Key] = true
+	}
+	next := make(map[string]bool, len(keys))
+	primary := ""
+	for _, k := range keys {
+		if valid[k] && !next[k] {
+			next[k] = true
+			primary = k
+		}
+	}
+	if primary == "" {
+		t.anchorKey = ""
+	} else {
+		t.anchorKey = primary
+	}
+	t.applyKeys(next, primary)
+}
+
+// ClearSelection removes every selected node.
+func (t *Tree) ClearSelection() {
+	t.anchorKey = ""
+	t.applyKeys(nil, "")
+}
+
+// SelectAll selects every node, including collapsed branches.
+func (t *Tree) SelectAll() {
+	next := make(map[string]bool)
+	primary := ""
+	for _, n := range t.allNodes() {
+		next[n.Key] = true
+		primary = n.Key
+	}
+	t.applyKeys(next, primary)
+}
+
 func (t *Tree) SetRoots(roots []*TreeNode) {
 	// Detach the slice: drag-reorder swaps in place, and a host holding
 	// the original slice must not see its own data mutated.
 	t.roots = append([]*TreeNode(nil), roots...)
+	for _, n := range t.allNodes() {
+		n.Selected = t.selectedKeys[n.Key]
+	}
 	t.tree.MarkDirty(t.id)
 }
 
 func (t *Tree) AddRoot(node *TreeNode) {
 	t.roots = append(t.roots, node)
+	node.Selected = t.selectedKeys[node.Key]
 	t.tree.MarkDirty(t.id)
 }
 

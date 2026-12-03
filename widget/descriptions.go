@@ -36,6 +36,8 @@ func NewDescriptions(tree *core.Tree, cfg *Config) *Descriptions {
 
 func (d *Descriptions) Title() string            { return d.title }
 func (d *Descriptions) Items() []DescriptionItem { return d.items }
+func (d *Descriptions) Columns() int             { return d.columns }
+func (d *Descriptions) Bordered() bool           { return d.bordered }
 func (d *Descriptions) SetTitle(t string)        { d.title = t }
 func (d *Descriptions) SetColumns(c int)         { d.columns = c }
 func (d *Descriptions) SetBordered(b bool)       { d.bordered = b }
