@@ -81,3 +81,10 @@ const (
 	TextureFormatRGBA8                      // 4 channels, 8 bits each (color images)
 	TextureFormatBGRA8                      // 4 channels, BGRA order
 )
+
+// FrameCaptureToggle is implemented by backends that can skip their per-frame
+// GPU->CPU readback. NewApp disables it for ordinary applications, while
+// off-screen test backends keep it enabled so Screenshot still works.
+type FrameCaptureToggle interface {
+	SetFrameCapture(enabled bool)
+}

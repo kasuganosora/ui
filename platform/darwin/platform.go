@@ -32,6 +32,11 @@ type Platform struct {
 	// Cached NSDefaultRunLoopMode constant
 	defaultRunLoopMode id
 
+	// Pointer events that AppKit delivered through a window we do not own.
+	// They cannot be mapped into main-window coordinates, so they are dropped
+	// instead of becoming (0,0) ghost clicks. Exposed for diagnostics.
+	droppedPointerEvents uint64
+
 	// Event timestamp base
 	timebase uint64
 }
@@ -116,6 +121,23 @@ func (p *Platform) CreateWindow(opts platform.WindowOptions) (platform.Window, e
 	p.mu.Unlock()
 
 	return w, nil
+}
+
+// PushAutoreleasePool implements platform.AutoreleasePoolScope. The process
+// bootstrap pool must stay alive (see Terminate), so every Run-loop iteration
+// gets a nested pool that is drained at the end of that iteration. Without it,
+// autoreleased CAMetalDrawables and their IOSurfaces pile up in the bootstrap
+// pool and the process grows without bound while rendering.
+func (p *Platform) PushAutoreleasePool() func() {
+	poolClass := objcClass("NSAutoreleasePool")
+	if poolClass == 0 {
+		return func() {}
+	}
+	pool := msgSend(msgSend(id(poolClass), selAlloc), selInit)
+	if pool == 0 {
+		return func() {}
+	}
+	return func() { msgSend(pool, selRelease) }
 }
 
 // PollEvents implements platform.Platform.
@@ -203,6 +225,23 @@ func (p *Platform) convertAndStoreEvent(nsevent id) {
 
 	// Get event type
 	eventType := uint64(msgSend(nsevent, selType))
+
+	// AppKit can route an event through a window we do not own (for example
+	// the focus-proxy window of a non-bundle CLI app while it is inactive).
+	// locationInWindow is relative to *that* window, so there is no valid
+	// main-window conversion. The old code left location at (0,0) and pushed
+	// a ghost pointer event: the widget tree then saw every click at the
+	// top-left corner, so floating overlays such as a context menu were
+	// impossible to hit and impossible to dismiss by clicking outside.
+	if w == nil && eventHasPointerPosition(eventType) {
+		p.mu.Lock()
+		p.droppedPointerEvents++
+		p.mu.Unlock()
+		// Bring the app/window back so the next click is delivered through the
+		// main window instead of the proxy.
+		p.reactivateIfNeeded()
+		return
+	}
 
 	// Get timestamp
 	timestamp := p.currentTimestamp()
@@ -405,6 +444,48 @@ func (p *Platform) convertAndStoreEvent(nsevent id) {
 			w.lastModifiers = modifiers
 		}
 	}
+}
+
+// eventHasPointerPosition reports whether the NSEvent carries coordinates in
+// locationInWindow. Keyboard, flags-changed and AppKit-defined events do not
+// need a window mapping and must keep flowing even while the app is inactive.
+func eventHasPointerPosition(t uint64) bool {
+	switch t {
+	case NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp,
+		NSEventTypeRightMouseDown, NSEventTypeRightMouseUp,
+		NSEventTypeMouseMoved, NSEventTypeLeftMouseDragged,
+		NSEventTypeRightMouseDragged, NSEventTypeMouseEntered,
+		NSEventTypeMouseExited, NSEventTypeScrollWheel,
+		NSEventTypeOtherMouseDown, NSEventTypeOtherMouseUp,
+		NSEventTypeOtherMouseDragged, NSEventTypeGesture,
+		NSEventTypeMagnify, NSEventTypeSwipe:
+		return true
+	}
+	return false
+}
+
+// reactivateIfNeeded restores the Cocoa activation state after AppKit routed
+// a click through a proxy window. Only called for such dropped events, so it
+// never steals focus while the user is working in another application.
+func (p *Platform) reactivateIfNeeded() {
+	if p.app != 0 && msgSend(p.app, objcSelector("isActive")) == 0 {
+		msgSend(p.app, selActivateIgnoringOtherApps, 1)
+	}
+	for _, w := range p.windows {
+		if !w.passthrough && w.visible {
+			msgSend(w.nswindow, selMakeKeyAndOrderFront, 0)
+			break
+		}
+	}
+}
+
+// DroppedPointerEvents returns the number of pointer events AppKit delivered
+// through a window this platform does not own. A sustained increase means the
+// app is not receiving events through its main window.
+func (p *Platform) DroppedPointerEvents() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.droppedPointerEvents
 }
 
 // pushEvent adds an event to the queue.

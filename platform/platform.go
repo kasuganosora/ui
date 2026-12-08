@@ -220,3 +220,10 @@ const (
 	CursorWait
 	CursorNone
 )
+
+// AutoreleasePoolScope is implemented by platforms whose Objective-C bridge
+// needs a per-iteration autorelease pool. Push returns the drain function for
+// the pool it created; callers must invoke it before the next iteration.
+type AutoreleasePoolScope interface {
+	PushAutoreleasePool() func()
+}

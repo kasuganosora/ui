@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -84,6 +85,12 @@ type Backend struct {
 	readbackMu  sync.RWMutex
 	lastFrame   *image.RGBA
 	readbackErr error // reason the most recent frame could not be captured
+	// frameCapture gates the per-frame GPU->CPU readback. ReadPixels needs a
+	// CPU copy taken while the drawable is still valid, but a normal app never
+	// calls it: doing the readback on every frame costs two full-frame
+	// allocations plus a synchronous GPU wait and slowly exhausts memory.
+	// Off-screen test backends keep it enabled; App.NewApp disables it.
+	frameCapture atomic.Bool
 
 	// Vertex ring buffer
 	vertexBuf    uintptr        // id<MTLBuffer>
@@ -103,12 +110,29 @@ type Backend struct {
 
 // New creates a new Metal backend.
 func New() *Backend {
-	return &Backend{
+	b := &Backend{
 		nextTexID: 1,
 		textures:  make(map[render.TextureHandle]*metalTexture),
 		dpiScale:  1.0,
 	}
+	b.frameCapture.Store(true)
+	return b
 }
+
+// SetFrameCapture enables or disables the per-frame GPU readback. Disabling it
+// drops the cached frame so ReadPixels cannot silently return a stale image.
+func (b *Backend) SetFrameCapture(enabled bool) {
+	b.frameCapture.Store(enabled)
+	if !enabled {
+		b.readbackMu.Lock()
+		b.lastFrame = nil
+		b.readbackErr = nil
+		b.readbackMu.Unlock()
+	}
+}
+
+// FrameCaptureEnabled reports whether ReadPixels has a live frame source.
+func (b *Backend) FrameCaptureEnabled() bool { return b.frameCapture.Load() }
 
 // Init implements render.Backend.
 func (b *Backend) Init(win platform.Window) error {
@@ -705,7 +729,9 @@ func (b *Backend) presentAndCommit() {
 		// scheduled for presentation. Wait for the GPU and cache a CPU copy now,
 		// while the drawable texture is still valid.
 		msgSend(b.cmdBuffer, selWaitUntilCompleted)
-		b.captureFrame()
+		if b.frameCapture.Load() {
+			b.captureFrame()
+		}
 		b.cmdBuffer = 0
 	}
 	b.drawableTex = 0
@@ -1269,6 +1295,9 @@ func (b *Backend) DPIScale() float32 {
 // ReadPixels implements render.Backend. It returns a copy of the last fully
 // rendered frame; an error is returned if no frame has been submitted yet.
 func (b *Backend) ReadPixels() (*image.RGBA, error) {
+	if !b.frameCapture.Load() {
+		return nil, fmt.Errorf("metal: frame capture is disabled; call SetFrameCapture(true) before rendering")
+	}
 	b.readbackMu.RLock()
 	last := b.lastFrame
 	err := b.readbackErr

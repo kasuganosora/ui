@@ -24,9 +24,10 @@ import (
 // Single test body, never t.Run: NewApp bootstraps Cocoa on the main thread.
 func TestTooltipOverlayPixelsOnRealGUI(t *testing.T) {
 	app, err := NewApp(AppOptions{
-		Title:  "GoUI Tooltip Overlay",
-		Width:  640,
-		Height: 480,
+		Title:        "GoUI Tooltip Overlay",
+		Width:        640,
+		Height:       480,
+		FrameCapture: true, // this test reads back the main framebuffer
 	})
 	if err != nil {
 		t.Fatalf("NewApp on real GUI: %v", err)

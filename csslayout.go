@@ -179,9 +179,16 @@ func applyLayoutResults(tree *core.Tree, engine *layout.Engine, nodeID layout.No
 	absX := parentX + result.X
 	absY := parentY + result.Y
 
-	tree.SetLayout(w.ElementID(), core.LayoutResult{
-		Bounds: uimath.NewRect(absX, absY, result.Width, result.Height),
-	})
+	// Floating overlays are outside the CSS flow: their hit rectangle is owned
+	// by the widget itself (ContextMenu.syncBounds, Notification, Dialog...).
+	// Writing the computed CSS bounds here zeroes that rectangle on the very
+	// next frame, leaving a menu that is visibly painted but impossible to
+	// click. Children still need the accumulated parent offset.
+	if !tree.IsOverlay(w.ElementID()) {
+		tree.SetLayout(w.ElementID(), core.LayoutResult{
+			Bounds: uimath.NewRect(absX, absY, result.Width, result.Height),
+		})
+	}
 
 	// Handle scrollable Content widget
 	scrollOffsetY := float32(0)

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -62,6 +63,13 @@ type AppOptions struct {
 
 	// TopMost keeps the window always on top of other windows.
 	TopMost bool
+
+	// FrameCapture enables the per-frame GPU->CPU readback needed by
+	// ReadPixels/Screenshot. It is off by default: a normal application never
+	// reads back its framebuffer, and doing it on every frame costs two
+	// full-frame allocations plus a synchronous GPU wait. Set it only for
+	// screenshot-based tests or an in-app screenshot feature.
+	FrameCapture bool
 
 	// OnLayout is an optional custom layout callback.
 	// If nil, the App uses a basic auto-layout.
@@ -169,6 +177,12 @@ func NewApp(opts AppOptions) (*App, error) {
 		a.win.Destroy()
 		a.plat.Terminate()
 		return nil, err
+	}
+	// ReadPixels is only used by off-screen screenshot tests. Without this,
+	// every presented frame copies the whole drawable back to the CPU, which
+	// costs two full-frame allocations and a synchronous GPU wait per frame.
+	if toggle, ok := a.backend.(render.FrameCaptureToggle); ok {
+		toggle.SetFrameCapture(opts.FrameCapture)
 	}
 
 	// --- Font System ---
@@ -474,11 +488,29 @@ func (a *App) Run() error {
 	}
 
 	needsRedraw := true
+	// Opt-in event tracing for on-device diagnosis of input stalls. Off by
+	// default so the FPS line stays clean.
+	traceEvents := os.Getenv("UI_EVENT_TRACE") != ""
+
+	// Cocoa autoreleased objects (drawables, strings, descriptors) belong to
+	// the innermost pool. Drain one per iteration instead of letting them all
+	// accumulate in the platform's process-wide bootstrap pool.
+	var pushPool func() func()
+	if scope, ok := a.plat.(platform.AutoreleasePoolScope); ok {
+		pushPool = scope.PushAutoreleasePool
+	}
 
 	for !a.win.ShouldClose() {
+		drainPool := func() {}
+		if pushPool != nil {
+			drainPool = pushPool()
+		}
 		events := a.plat.PollEvents()
 		if len(events) > 0 {
 			needsRedraw = true
+			if traceEvents {
+				fmt.Printf("\n[ui:event] %d events, first=%+v\n", len(events), events[0])
+			}
 		}
 		for i := range events {
 			a.handleEvent(&events[i])
@@ -509,6 +541,7 @@ func (a *App) Run() error {
 		} else {
 			time.Sleep(16 * time.Millisecond)
 		}
+		drainPool()
 	}
 
 	fmt.Println()

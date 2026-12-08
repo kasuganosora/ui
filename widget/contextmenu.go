@@ -58,6 +58,22 @@ func NewContextMenu(tree *core.Tree, cfg *Config) *ContextMenu {
 			e.StopPropagation()
 		}
 	})
+	// Dismiss on a press outside the painted menu. This lives on the root in
+	// the capture phase so it runs before whatever widget was hit; without it
+	// a menu opened by right-click stays on screen forever unless an item is
+	// activated or Escape is pressed. A right-click elsewhere also passes
+	// through here first, then re-opens the menu at the new position.
+	tree.AddHandler(tree.Root(), event.MouseDown, func(e *event.Event) {
+		if !cm.visible {
+			return
+		}
+		r := cm.MenuRect()
+		if e.GlobalX >= r.X && e.GlobalX <= r.X+r.Width &&
+			e.GlobalY >= r.Y && e.GlobalY <= r.Y+r.Height {
+			return
+		}
+		cm.Hide()
+	})
 	bindArrows(tree, cm.id, func(k event.Key) bool {
 		if !cm.visible {
 			return false

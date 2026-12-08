@@ -579,17 +579,21 @@ func cstring(s string) *byte {
 	return &b[0]
 }
 
-// nsString creates an NSString from a Go string
+// nsString creates an owned NSString from a Go string. Every caller either
+// releases it or keeps it for the lifetime of the Platform, so the result must
+// be retained: stringWithUTF8String: alone returns an autoreleased object,
+// which becomes a dangling pointer once the Run-loop iteration pool drains.
 func nsString(s string) id {
 	cls := objcClass("NSString")
 	if cls == 0 {
 		return 0
 	}
-	if s == "" {
-		return msgSend(msgSend(id(cls), selAlloc), selInit)
-	}
 	cstr := cstring(s)
-	return msgSend(id(cls), selStringWithUTF8String, uintptr(unsafe.Pointer(cstr)))
+	ns := msgSend(id(cls), selStringWithUTF8String, uintptr(unsafe.Pointer(cstr)))
+	if ns == 0 {
+		return 0
+	}
+	return msgSend(ns, selRetain)
 }
 
 // goString converts an NSString to a Go string

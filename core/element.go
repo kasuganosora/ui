@@ -569,6 +569,17 @@ func (t *Tree) SetOverlay(id ElementID, on bool) {
 	}
 }
 
+// IsOverlay reports whether an element is a floating popup hit target.
+// Layout engines use this to leave its bounds alone: overlays own their hit
+// rectangle (for example ContextMenu.syncBounds) and paint outside the normal
+// CSS flow, so recomputing their bounds would erase the popup's hit area.
+func (t *Tree) IsOverlay(id ElementID) bool {
+	if elem := t.elements[id]; elem != nil {
+		return elem.overlay
+	}
+	return false
+}
+
 // HitTest finds the element at the given point. A regular hit and the
 // last eligible overlay are compared by tree order, so a dialog opened
 // after a popup covers that popup, while a popup opened inside the
