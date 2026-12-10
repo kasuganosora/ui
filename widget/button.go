@@ -34,6 +34,17 @@ const (
 	ThemeSuccess
 )
 
+// ButtonAlign controls where the label sits inside the button's bounds.
+// Sidebar/source-list rows need left alignment; the default (centre) is the
+// push-button convention and stays the zero value.
+type ButtonAlign uint8
+
+const (
+	ButtonAlignCenter ButtonAlign = iota
+	ButtonAlignLeft
+	ButtonAlignRight
+)
+
 // ButtonShape controls the button shape.
 type ButtonShape uint8
 
@@ -56,6 +67,7 @@ type Button struct {
 	theme   ButtonTheme
 	size    Size
 	shape   ButtonShape
+	align   ButtonAlign
 	ghost   bool
 	loading bool
 
@@ -106,6 +118,8 @@ func NewButton(tree *core.Tree, label string, cfg *Config) *Button {
 }
 
 func (b *Button) Content() string        { return b.content }
+func (b *Button) Align() ButtonAlign     { return b.align }
+func (b *Button) SetAlign(a ButtonAlign) { b.align = a }
 func (b *Button) Variant() ButtonVariant { return b.variant }
 func (b *Button) Disabled() bool         { return b.disabled }
 func (b *Button) IsDisabled() bool       { return b.disabled } // backward compat
@@ -201,6 +215,16 @@ func (b *Button) themeBaseColor() uimath.Color {
 	}
 }
 
+// hoverSurface derives a low-contrast pressed/hover wash from the theme's
+// text colour. The previous hardcoded light greys (#f3f3f3 / #e8e8e8)
+// flashed white on dark themes, which made every chrome button outline
+// read as a broken boundary on hover.
+func hoverSurface(cfg *Config, alpha float32) uimath.Color {
+	c := cfg.TextColor
+	c.A = alpha
+	return c
+}
+
 func (b *Button) bgColor() uimath.Color {
 	cfg := b.config
 	if b.disabled {
@@ -253,34 +277,34 @@ func (b *Button) bgColor() uimath.Color {
 	case ButtonBase:
 		// ThemeDefault + Base = default button (white bg, gray border)
 		if b.pressed {
-			return uimath.ColorHex("#e8e8e8")
+			return hoverSurface(cfg, 0.12)
 		}
 		if hovered {
-			return uimath.ColorHex("#f3f3f3")
+			return hoverSurface(cfg, 0.06)
 		}
 		return cfg.BgColor
 	case ButtonOutline:
 		if b.pressed {
-			return uimath.ColorHex("#e8e8e8")
+			return hoverSurface(cfg, 0.12)
 		}
 		if hovered {
-			return uimath.ColorHex("#f3f3f3")
+			return hoverSurface(cfg, 0.06)
 		}
 		return cfg.BgColor
 	case ButtonText:
 		if b.pressed {
-			return uimath.ColorHex("#e8e8e8")
+			return hoverSurface(cfg, 0.12)
 		}
 		if hovered {
-			return uimath.ColorHex("#f3f3f3")
+			return hoverSurface(cfg, 0.06)
 		}
 		return uimath.ColorTransparent
 	case ButtonDashed:
 		if b.pressed {
-			return uimath.ColorHex("#e8e8e8")
+			return hoverSurface(cfg, 0.12)
 		}
 		if hovered {
-			return uimath.ColorHex("#f3f3f3")
+			return hoverSurface(cfg, 0.06)
 		}
 		return cfg.BgColor
 	default:
@@ -470,6 +494,12 @@ func (b *Button) Draw(buf *render.CommandBuffer) {
 			tw := cfg.TextRenderer.MeasureText(displayLabel, fontSize)
 			lh := cfg.TextRenderer.LineHeight(fontSize)
 			tx := bounds.X + (bounds.Width-tw)/2
+			switch b.align {
+			case ButtonAlignLeft:
+				tx = bounds.X + cfg.SpaceSM
+			case ButtonAlignRight:
+				tx = bounds.X + bounds.Width - cfg.SpaceSM - tw
+			}
 			ty := bounds.Y + (bounds.Height-lh)/2
 			maxW := bounds.Width - cfg.SpaceSM*2
 			cfg.TextRenderer.DrawText(buf, displayLabel, tx, ty, fontSize, maxW, b.textColor(), 1)

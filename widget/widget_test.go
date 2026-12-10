@@ -560,13 +560,13 @@ func TestButtonHoverAndPressed(t *testing.T) {
 	btn := NewButton(tree, "X", nil)
 	tree.SetHovered(btn.ElementID(), true)
 	bg := btn.bgColor()
-	if bg != uimath.ColorHex("#f3f3f3") {
-		t.Errorf("hovered default button should use #f3f3f3, got %+v", bg)
+	if bg != hoverSurface(btn.config, 0.06) {
+		t.Errorf("hovered default button should use a theme-derived wash, got %+v", bg)
 	}
 	btn.pressed = true
 	bg = btn.bgColor()
-	if bg != uimath.ColorHex("#e8e8e8") {
-		t.Errorf("pressed default button should use #e8e8e8, got %+v", bg)
+	if bg != hoverSurface(btn.config, 0.12) {
+		t.Errorf("pressed default button should use a theme-derived wash, got %+v", bg)
 	}
 
 	// ThemePrimary + ButtonBase = blue filled button
