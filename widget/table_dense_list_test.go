@@ -162,7 +162,7 @@ func TestTableGutterDotOffsetIconSizeAndSeededSort(t *testing.T) {
 	tb.Draw(buf)
 	for _, cmd := range buf.Commands() {
 		if cmd.Type == render.CmdRect && cmd.Rect != nil && cmd.Rect.FillColor == dot {
-			want := float32(30)/2 - 9/2 + 5
+			want := float32(30)/2 - float32(9)/2 + 5
 			if got := cmd.Rect.Bounds.X; got != want {
 				t.Fatalf("gutter dot x %.1f, want %.1f", got, want)
 			}
