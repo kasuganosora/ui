@@ -1129,11 +1129,17 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 		if cfg.TextRenderer != nil {
 			lh := cfg.TextRenderer.LineHeight(cfg.FontSizeSm)
 			tw := cfg.TextRenderer.MeasureText(col.Title, cfg.FontSizeSm)
-			tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align)
+			sorted := t.sortIndicator && col.Sorter && t.sortKey == t.columnKey(i) && t.headerH >= 16
+			align := col.Align
+			if sorted {
+				// The caret owns the column's trailing edge. A right-aligned
+				// or centred title moves to the leading inset so the two
+				// never overlap, matching a native sortable list header.
+				align = TableAlignLeft
+			}
+			tx, maxW := tableCellText(cfg, cx, cw, tw, align)
 			emitText(cfg, buf, col.Title, tx, bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, maxW, headerTextColor, 1, tableTextZ)
-			// The sort caret sits in the column's trailing edge so it never
-			// pushes a centred header title off its alignment.
-			if t.sortIndicator && col.Sorter && t.sortKey == t.columnKey(i) && t.headerH >= 16 {
+			if sorted {
 				mark := "^"
 				if t.sortDesc {
 					mark = "v"
