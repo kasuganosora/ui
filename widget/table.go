@@ -157,6 +157,7 @@ type Table struct {
 	// gutter, per-cell badges and their own chrome. All of these default to
 	// zero, which reproduces the plain Table exactly.
 	gutterWidth    float32
+	cellInset      float32 // 0 = cfg.SpaceMD derived; host lists set their own
 	styler         TableStyler
 	chrome         TableChrome
 	columnDividers *bool
@@ -395,6 +396,35 @@ func (t *Table) SetGutterWidth(w float32) {
 	t.tree.MarkDirty(t.id)
 }
 func (t *Table) GutterWidth() float32 { return t.gutterWidth }
+
+// SetCellInset overrides the leading/trailing space between a cell's text
+// and its column dividers. cfg.SpaceMD is a page-level token shared by every
+// widget (buttons, inputs, menus), so a dense table cannot use it to express
+// its own reading gutter without changing the whole window. The inset also
+// drives decoration geometry and the header's sort caret.
+func (t *Table) SetCellInset(v float32) {
+	if v < 0 {
+		v = 0
+	}
+	t.cellInset = v
+	t.tree.MarkDirty(t.id)
+}
+
+func (t *Table) CellInset() float32 { return t.cellInset }
+
+func (t *Table) insetFor(colWidth float32) float32 {
+	inset := t.cellInset
+	if inset <= 0 {
+		return tableCellInset(t.config, colWidth)
+	}
+	if cap := colWidth / 4; inset > cap {
+		inset = cap
+	}
+	if inset < 1 {
+		inset = 1
+	}
+	return inset
+}
 
 // SetStyler installs the per-cell decoration callback. Passing nil restores
 // plain text cells. col == -1 addresses the row gutter.
@@ -1006,8 +1036,7 @@ func (t *Table) updateHover(globalY float32) {
 // Note: glyph advances are logical pixels at every DPI (the font engine
 // divides physical metrics by the DPI scale), so this is a spacing issue,
 // not a DPI unit mismatch.
-func tableCellText(cfg *Config, cx, colWidth, textWidth float32, align TableColumnAlign) (tx, maxW float32) {
-	inset := tableCellInset(cfg, colWidth)
+func tableCellText(cfg *Config, cx, colWidth, textWidth float32, align TableColumnAlign, inset float32) (tx, maxW float32) {
 	maxW = colWidth - inset*2
 	if maxW < 1 {
 		maxW = 1
@@ -1139,7 +1168,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				// never overlap, matching a native sortable list header.
 				align = TableAlignLeft
 			}
-			tx, maxW := tableCellText(cfg, cx, cw, tw, align)
+			tx, maxW := tableCellText(cfg, cx, cw, tw, align, t.insetFor(cw))
 			emitText(cfg, buf, col.Title, tx, bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, maxW, headerTextColor, 1, tableTextZ)
 			if sorted {
 				mark := "^"
@@ -1147,7 +1176,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 					mark = "v"
 				}
 				mw := cfg.TextRenderer.MeasureText(mark, cfg.FontSizeSm)
-				emitText(cfg, buf, mark, cx+cw-tableCellInset(cfg, cw)-mw,
+				emitText(cfg, buf, mark, cx+cw-t.insetFor(cw)-mw,
 					bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, mw+1, headerTextColor, 1, tableTextZ)
 			}
 		}
@@ -1253,7 +1282,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				if t.styler != nil {
 					style = t.styler(ri, ci, cell)
 				}
-				inset := tableCellInset(cfg, cw)
+				inset := t.insetFor(cw)
 				advance := float32(0)
 				if style.Icon != TableIconNone {
 					sz := style.IconSize
@@ -1283,7 +1312,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				}
 				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
 				tw := cfg.TextRenderer.MeasureText(cell, cfg.FontSize)
-				tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align)
+				tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align, inset)
 				if advance > 0 {
 					if col.Align == TableAlignLeft {
 						tx += advance
@@ -1310,10 +1339,17 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 						bh = t.rowHeight - 2
 					}
 					buf.DrawRect(render.RectCmd{
-						Bounds:    uimath.NewRect(tx-pad, ry+(t.rowHeight-bh)/2, bw, bh),
+						Bounds:    uimath.NewRect(tx, ry+(t.rowHeight-bh)/2, bw, bh),
 						FillColor: style.Badge,
 						Corners:   uimath.CornersAll(3),
 					}, 2, 1)
+					// The pill owns the text's leading pad; move the glyphs
+					// inside it so the inset stays the true reading gutter.
+					tx += pad
+					maxW -= pad
+					if maxW < 1 {
+						maxW = 1
+					}
 				}
 				color := cfg.TextColor
 				if style.TextColor.A > 0 {

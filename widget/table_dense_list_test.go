@@ -315,3 +315,55 @@ func TestTableDenseStyleControlsBadgeHeightAndDotSize(t *testing.T) {
 	}
 	_ = cfg
 }
+
+// The reading gutter is a table-level decision: page-level SpaceMD also
+// sizes buttons, inputs and menus, so a host list must be able to widen its
+// cell inset without loosening the rest of the window.
+func TestTableCellInsetIsIndependentOfPageSpacing(t *testing.T) {
+	_, tb, cfg, probe := denseTable(t)
+	if tb.CellInset() != 0 {
+		t.Fatal("default inset should be derived from the theme")
+	}
+	tb.SetGutterWidth(30)
+	tb.SetCellInset(8)
+	if got := tb.CellInset(); got != 8 {
+		t.Fatalf("cell inset %.0f", got)
+	}
+	if got := tableCellInset(tb.config, 58); got != 58.0/4 {
+		// 58pt column caps the page-level 16pt token at width/4.
+		t.Errorf("page-level spacing changed to %.0f", got)
+	}
+	_ = cfg
+	badge := uimath.ColorHex("#2359A8")
+	tb.SetStyler(func(row, col int, value string) TableCellStyle {
+		if col == 2 {
+			return TableCellStyle{Badge: badge, BadgePad: 5, Icon: TableIconLock, IconSize: 10}
+		}
+		return TableCellStyle{}
+	})
+	buf := render.NewCommandBuffer()
+	tb.Draw(buf)
+	// Method column starts at 30 (gutter) + 34 + auto(278) = 342.
+	methodX := float32(342)
+	x, _, ok := probe.find("POST")
+	if !ok {
+		t.Fatal("POST cell missing")
+	}
+	// inset + icon advance + badge pad
+	want := methodX + 8 + (10 + 4) + 5
+	if x != want {
+		t.Errorf("decorated text x %.0f, want %.0f", x, want)
+	}
+	// The pill's left edge sits on the inset, not on the divider.
+	for _, cmd := range buf.Commands() {
+		if cmd.Type == render.CmdRect && cmd.Rect != nil && cmd.Rect.FillColor == badge {
+			if got := cmd.Rect.Bounds.X; got != methodX+8+14 {
+				t.Errorf("pill left edge %.0f, want %.0f", got, methodX+8+14)
+			}
+		}
+	}
+	// A narrow column caps the inset so it cannot eat the whole cell.
+	if got := tb.insetFor(20); got != 5 {
+		t.Errorf("inset for a 20pt column = %.0f, want 5", got)
+	}
+}
