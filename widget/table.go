@@ -39,6 +39,49 @@ type TableColumn struct {
 	Sorter   bool             // whether column is sortable
 }
 
+// TableIcon is a small geometric glyph drawn in a cell's leading inset.
+// Icons are paint-only: they never enter the row model, the clipboard output
+// or the sorter, so a host can decorate a text column without changing any
+// of the table's behaviours.
+type TableIcon int
+
+const (
+	TableIconNone    TableIcon = iota
+	TableIconBrowser           // concentric coloured rings (a browser favicon)
+	TableIconLock              // closed padlock
+	TableIconUnlock            // open padlock
+	TableIconCopy              // overlapping squares (a "tools" affordance)
+)
+
+// TableCellStyle is the optional per-cell paint override returned by a
+// TableStyler. A zero-alpha colour inherits the shared theme, so callers
+// only set what they actually need.
+type TableCellStyle struct {
+	TextColor uimath.Color // overrides cfg.TextColor for this cell
+	Badge     uimath.Color // rounded pill behind the cell text
+	BadgeText uimath.Color // text colour on that pill (white when unset)
+	BadgePad  float32      // horizontal padding inside the pill (default 5)
+	Dot       uimath.Color // filled dot drawn in the leading inset
+	Icon      TableIcon    // geometric glyph drawn in the leading inset
+	IconColor uimath.Color // primary colour of that glyph (white when unset)
+}
+
+// TableStyler supplies decoration for one virtualised cell. col == -1
+// addresses the fixed row gutter (see SetGutterWidth); value is empty there.
+// Only cells that are actually painted ask for a style.
+type TableStyler func(row, col int, value string) TableCellStyle
+
+// TableChrome overrides the four surfaces a dense host list needs to control
+// independently of the page theme: header fill, zebra stripe, selected row
+// and the hairlines. Zero-alpha colours fall back to the theme-derived
+// values, so an ordinary Table keeps its existing appearance.
+type TableChrome struct {
+	Header    uimath.Color
+	Stripe    uimath.Color
+	Selection uimath.Color
+	Divider   uimath.Color
+}
+
 // RowEventContext provides context for row events. GlobalX/GlobalY and
 // ColIndex are populated by Table for every row event; a context-menu host
 // uses the coordinates to place its menu at the pointer. Keyboard is true for
@@ -105,6 +148,16 @@ type Table struct {
 	// cell events still address original column indices, while geometry,
 	// painting and clipboard output skip the hidden ones.
 	hiddenCols map[int]bool
+
+	// Dense host lists (a network debugger, a log viewer) paint a fixed row
+	// gutter, per-cell badges and their own chrome. All of these default to
+	// zero, which reproduces the plain Table exactly.
+	gutterWidth    float32
+	styler         TableStyler
+	chrome         TableChrome
+	columnDividers *bool
+	rowDividers    bool
+	sortIndicator  bool
 }
 
 // SortInfo describes a column sort state.
@@ -142,6 +195,7 @@ func NewTable(tree *core.Tree, columns []TableColumn, cfg *Config) *Table {
 		hiddenCols:  make(map[int]bool),
 		anchorRow:   -1,
 		multiSelect: true,
+		rowDividers: true,
 	}
 
 	// Keyboard navigation mirrors mouse selection without stealing the
@@ -315,6 +369,65 @@ func (t *Table) SetSize(s Size)         { t.size = s }
 func (t *Table) SetRowKey(k string)     { t.rowKey = k }
 func (t *Table) RowKey() string         { return t.rowKey }
 
+// SetHeaderHeight / HeaderHeight expose the header band's rhythm. Dense
+// lists use a 20–28pt header while ordinary tables keep the 48pt default.
+func (t *Table) SetHeaderHeight(h float32) {
+	if h < 0 {
+		h = 0
+	}
+	t.headerH = h
+	t.tree.MarkDirty(t.id)
+}
+func (t *Table) HeaderHeight() float32 { return t.headerH }
+
+// SetGutterWidth reserves a fixed strip at the left of every row for a
+// status marker. It is outside the column model: sorting, hidden columns,
+// clipboard output and row data still address columns from index 0.
+func (t *Table) SetGutterWidth(w float32) {
+	if w < 0 {
+		w = 0
+	}
+	t.gutterWidth = w
+	t.tree.MarkDirty(t.id)
+}
+func (t *Table) GutterWidth() float32 { return t.gutterWidth }
+
+// SetStyler installs the per-cell decoration callback. Passing nil restores
+// plain text cells. col == -1 addresses the row gutter.
+func (t *Table) SetStyler(fn TableStyler) {
+	t.styler = fn
+	t.tree.MarkDirty(t.id)
+}
+
+// SetChrome overrides the header / stripe / selection / hairline colours.
+// Zero-alpha fields inherit the theme-derived colour.
+func (t *Table) SetChrome(c TableChrome) {
+	t.chrome = c
+	t.tree.MarkDirty(t.id)
+}
+
+// SetColumnDividers decouples the vertical hairlines from the outer border.
+// A borderless host list still wants column separators; a bordered table
+// keeps them by default.
+func (t *Table) SetColumnDividers(v bool) {
+	t.columnDividers = &v
+	t.tree.MarkDirty(t.id)
+}
+
+// SetRowDividers controls the 1pt rule at the bottom of every row. Striped
+// dense lists rely on the alternating fill instead.
+func (t *Table) SetRowDividers(v bool) {
+	t.rowDividers = v
+	t.tree.MarkDirty(t.id)
+}
+
+// SetSortIndicator draws a caret at the right edge of the sorted column's
+// header, matching the visual affordance of a click-to-sort list header.
+func (t *Table) SetSortIndicator(v bool) {
+	t.sortIndicator = v
+	t.tree.MarkDirty(t.id)
+}
+
 // OnRowClick sets the callback for row click events.
 func (t *Table) OnRowClick(fn func(ctx RowEventContext)) { t.onRowClick = fn }
 
@@ -385,6 +498,10 @@ func (t *Table) keyColumn() int {
 func (t *Table) isSelected(ri int) bool {
 	return len(t.selected) > 0 && t.selected[t.rowIdentity(ri)]
 }
+
+// IsRowSelected lets a styler adapt text and badges to the row's selection
+// state without rebuilding a SelectedRows set on every painted cell.
+func (t *Table) IsRowSelected(ri int) bool { return t.isSelected(ri) }
 
 // SelectedRows returns the ascending indices of selected rows currently in
 // the data set. Identities whose record disappeared are dropped implicitly.
@@ -681,7 +798,7 @@ func (t *Table) visibleSpan() (start, end int) {
 
 func (t *Table) sortAt(gx float32) {
 	widths := t.colWidths()
-	x := t.Bounds().X
+	x := t.Bounds().X + t.gutterWidth
 	col := -1
 	for _, i := range t.visibleCols() {
 		w := widths[i]
@@ -802,7 +919,7 @@ func (t *Table) rowAt(gx, gy float32) (int, int) {
 		return -1, -1
 	}
 	colIdx := -1
-	rx := gx - bounds.X
+	rx := gx - bounds.X - t.gutterWidth
 	cx := float32(0)
 	widths := t.colWidths()
 	for _, ci := range t.visibleCols() {
@@ -878,13 +995,7 @@ func (t *Table) updateHover(globalY float32) {
 // divides physical metrics by the DPI scale), so this is a spacing issue,
 // not a DPI unit mismatch.
 func tableCellText(cfg *Config, cx, colWidth, textWidth float32, align TableColumnAlign) (tx, maxW float32) {
-	inset := cfg.SpaceMD
-	if inset > colWidth/4 {
-		inset = colWidth / 4
-	}
-	if inset < 1 {
-		inset = 1
-	}
+	inset := tableCellInset(cfg, colWidth)
 	maxW = colWidth - inset*2
 	if maxW < 1 {
 		maxW = 1
@@ -922,7 +1033,7 @@ func (t *Table) colWidths() []float32 {
 		}
 	}
 	if autoCount > 0 {
-		autoW := (bounds.Width - totalFixed) / float32(autoCount)
+		autoW := (bounds.Width - t.gutterWidth - totalFixed) / float32(autoCount)
 		if autoW < 40 {
 			autoW = 40
 		}
@@ -951,11 +1062,29 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 	}
 	// Surfaces and rules come from the theme instead of baked-in greys, so a
 	// dark theme, reduced transparency and increased contrast all reach the
-	// table. The tint is 5% of the text colour — visually the same light grey
-	// as the old hardcoded header, but derived.
+	// table. Chrome overrides let a dense host list match a specific design
+	// without hard-coding colours in the widget.
 	surface := cfg.BgColor.Lerp(cfg.TextColor, 0.05)
 	surface.A = 1
+	if t.chrome.Header.A > 0 {
+		surface = t.chrome.Header
+	}
+	stripe := surface
+	if t.chrome.Stripe.A > 0 {
+		stripe = t.chrome.Stripe
+	}
 	hairline := cfg.Hairline()
+	if t.chrome.Divider.A > 0 {
+		hairline = t.chrome.Divider
+	}
+	dividers := t.bordered
+	if t.columnDividers != nil {
+		dividers = *t.columnDividers
+	}
+	selColor := cfg.PrimaryColor.WithAlpha(0.16)
+	if t.chrome.Selection.A > 0 {
+		selColor = t.chrome.Selection
+	}
 
 	// Outer border
 	if t.bordered {
@@ -983,24 +1112,36 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 
 	// Header text
 	headerTextColor := cfg.TextSecondaryColor
-	cx := bounds.X
+	cx := bounds.X + t.gutterWidth
 	for pos, i := range visible {
 		col := t.columns[i]
+		cw := colWidths[i]
 		if cfg.TextRenderer != nil {
 			lh := cfg.TextRenderer.LineHeight(cfg.FontSizeSm)
 			tw := cfg.TextRenderer.MeasureText(col.Title, cfg.FontSizeSm)
-			tx, maxW := tableCellText(cfg, cx, colWidths[i], tw, col.Align)
+			tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align)
 			emitText(cfg, buf, col.Title, tx, bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, maxW, headerTextColor, 1, tableTextZ)
+			// The sort caret sits in the column's trailing edge so it never
+			// pushes a centred header title off its alignment.
+			if t.sortIndicator && col.Sorter && t.sortKey == t.columnKey(i) && t.headerH >= 16 {
+				mark := "^"
+				if t.sortDesc {
+					mark = "v"
+				}
+				mw := cfg.TextRenderer.MeasureText(mark, cfg.FontSizeSm)
+				emitText(cfg, buf, mark, cx+cw-tableCellInset(cfg, cw)-mw,
+					bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, mw+1, headerTextColor, 1, tableTextZ)
+			}
 		}
 
-		// Vertical column divider in header (bordered mode)
-		if t.bordered && pos < len(visible)-1 {
+		// Vertical column divider in header
+		if dividers && pos < len(visible)-1 {
 			buf.DrawRect(render.RectCmd{
-				Bounds:    uimath.NewRect(cx+colWidths[i]-0.5, bounds.Y+8, 1, t.headerH-16),
+				Bounds:    uimath.NewRect(cx+cw-0.5, bounds.Y+4, 1, t.headerH-8),
 				FillColor: hairline,
 			}, 2, 1)
 		}
-		cx += colWidths[i]
+		cx += cw
 	}
 
 	// Header bottom border
@@ -1023,7 +1164,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 		if (t.hover && ri == t.hoveredRow) || (t.stripe && ri%2 == 1) {
 			buf.DrawRect(render.RectCmd{
 				Bounds:    uimath.NewRect(bounds.X+1, ry, bounds.Width-2, t.rowHeight),
-				FillColor: surface,
+				FillColor: stripe,
 			}, 1, 1)
 		}
 		// Selection wins over hover and stripe. It is painted after them in the
@@ -1032,12 +1173,16 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 		if t.isSelected(ri) {
 			buf.DrawRect(render.RectCmd{
 				Bounds:    uimath.NewRect(bounds.X+1, ry, bounds.Width-2, t.rowHeight),
-				FillColor: cfg.PrimaryColor.WithAlpha(0.16),
+				FillColor: selColor,
 			}, 1, 1)
-			buf.DrawRect(render.RectCmd{
-				Bounds:    uimath.NewRect(bounds.X+1, ry+1, 3, t.rowHeight-2),
-				FillColor: cfg.PrimaryColor,
-			}, 2, 1)
+			// A solid selection colour already marks the row; the default
+			// translucent tint needs the primary-colour edge to be readable.
+			if t.chrome.Selection.A == 0 {
+				buf.DrawRect(render.RectCmd{
+					Bounds:    uimath.NewRect(bounds.X+1, ry+1, 3, t.rowHeight-2),
+					FillColor: cfg.PrimaryColor,
+				}, 2, 1)
+			}
 		}
 
 		// Keyboard cursor: a focus ring distinct from the selection tint, so
@@ -1051,27 +1196,111 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 		}
 
 		// Row bottom divider
-		buf.DrawRect(render.RectCmd{
-			Bounds:    uimath.NewRect(bounds.X, ry+t.rowHeight-1, bounds.Width, 1),
-			FillColor: hairline,
-		}, 2, 1)
+		if t.rowDividers {
+			buf.DrawRect(render.RectCmd{
+				Bounds:    uimath.NewRect(bounds.X, ry+t.rowHeight-1, bounds.Width, 1),
+				FillColor: hairline,
+			}, 2, 1)
+		}
+
+		// The row gutter is outside the column model; its marker comes from
+		// the same styler as the cells, with col == -1.
+		if t.gutterWidth > 0 && t.styler != nil {
+			gs := t.styler(ri, -1, "")
+			if gs.Dot.A > 0 {
+				d := t.rowHeight * 0.4
+				if d > 9 {
+					d = 9
+				}
+				buf.DrawRect(render.RectCmd{
+					Bounds:    uimath.NewRect(bounds.X+t.gutterWidth/2-d/2, ry+(t.rowHeight-d)/2, d, d),
+					FillColor: gs.Dot,
+					Corners:   uimath.CornersAll(d / 2),
+				}, 2, 1)
+			}
+		}
 
 		// Cell text. Iterate visible column indices so a hidden column does
 		// not shift the remaining cells into the wrong geometry.
-		cx = bounds.X
+		cx = bounds.X + t.gutterWidth
 		for pos, ci := range visible {
 			col := t.columns[ci]
 			cw := colWidths[ci]
 			if ci < len(row) && cfg.TextRenderer != nil {
 				cell := row[ci]
+				style := TableCellStyle{}
+				if t.styler != nil {
+					style = t.styler(ri, ci, cell)
+				}
+				inset := tableCellInset(cfg, cw)
+				advance := float32(0)
+				if style.Icon != TableIconNone {
+					sz := t.rowHeight - 4
+					if sz > 14 {
+						sz = 14
+					}
+					drawTableIcon(buf, style, cx+inset, ry+(t.rowHeight-sz)/2, sz)
+					advance = sz + 4
+				}
+				if style.Dot.A > 0 {
+					d := t.rowHeight * 0.4
+					if d > 9 {
+						d = 9
+					}
+					buf.DrawRect(render.RectCmd{
+						Bounds:    uimath.NewRect(cx+inset, ry+(t.rowHeight-d)/2, d, d),
+						FillColor: style.Dot,
+						Corners:   uimath.CornersAll(d / 2),
+					}, 2, 1)
+					advance = d + 5
+				}
 				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
 				tw := cfg.TextRenderer.MeasureText(cell, cfg.FontSize)
 				tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align)
-				emitText(cfg, buf, cell, tx, ry+(t.rowHeight-lh)/2, cfg.FontSize, maxW, cfg.TextColor, 1, tableTextZ)
+				if advance > 0 {
+					if col.Align == TableAlignLeft {
+						tx += advance
+					}
+					maxW = cw - inset*2 - advance
+					if maxW < 1 {
+						maxW = 1
+					}
+				}
+				if style.Badge.A > 0 && cell != "" {
+					pad := style.BadgePad
+					if pad <= 0 {
+						pad = 5
+					}
+					bw := tw + pad*2
+					if bw > maxW {
+						bw = maxW
+					}
+					bh := lh + 2
+					if bh > t.rowHeight-2 {
+						bh = t.rowHeight - 2
+					}
+					buf.DrawRect(render.RectCmd{
+						Bounds:    uimath.NewRect(tx-pad, ry+(t.rowHeight-bh)/2, bw, bh),
+						FillColor: style.Badge,
+						Corners:   uimath.CornersAll(3),
+					}, 2, 1)
+				}
+				color := cfg.TextColor
+				if style.TextColor.A > 0 {
+					color = style.TextColor
+				}
+				if style.Badge.A > 0 {
+					if style.BadgeText.A > 0 {
+						color = style.BadgeText
+					} else {
+						color = uimath.RGBA(1, 1, 1, 1)
+					}
+				}
+				emitText(cfg, buf, cell, tx, ry+(t.rowHeight-lh)/2, cfg.FontSize, maxW, color, 1, tableTextZ)
 			}
 
-			// Vertical column divider (bordered mode)
-			if t.bordered && pos < len(visible)-1 {
+			// Vertical column divider
+			if dividers && pos < len(visible)-1 {
 				buf.DrawRect(render.RectCmd{
 					Bounds:    uimath.NewRect(cx+cw-0.5, ry, 1, t.rowHeight),
 					FillColor: hairline,
@@ -1080,4 +1309,72 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 			cx += cw
 		}
 	}
+}
+
+// tableCellInset is the single source of truth for the cell's leading and
+// trailing gutter. Both the text alignment and the decoration geometry use
+// it, so an icon or a dot cannot desynchronise from the painted text.
+func tableCellInset(cfg *Config, colWidth float32) float32 {
+	inset := cfg.SpaceMD
+	if inset > colWidth/4 {
+		inset = colWidth / 4
+	}
+	if inset < 1 {
+		inset = 1
+	}
+	return inset
+}
+
+func (t *Table) columnKey(i int) string {
+	if i < 0 || i >= len(t.columns) {
+		return ""
+	}
+	if k := t.columns[i].ColKey; k != "" {
+		return k
+	}
+	return t.columns[i].Title
+}
+
+// drawTableIcon paints one of the small geometric glyphs a dense list uses
+// in place of an image asset. Everything here is a rect command at z=2, so
+// the cell text (z=3) still wins if they ever overlap.
+func drawTableIcon(buf *render.CommandBuffer, style TableCellStyle, x, y, size float32) {
+	ink := style.IconColor
+	if ink.A == 0 {
+		ink = uimath.RGBA(0.85, 0.85, 0.85, 1)
+	}
+	rect := func(bx, by, bw, bh float32, fill, border uimath.Color, corners uimath.Corners) {
+		buf.DrawRect(render.RectCmd{
+			Bounds:      uimath.NewRect(bx, by, bw, bh),
+			FillColor:   fill,
+			BorderColor: border,
+			BorderWidth: 1,
+			Corners:     corners,
+		}, 2, 1)
+	}
+	transparent := uimath.RGBA(0, 0, 0, 0)
+	switch style.Icon {
+	case TableIconBrowser:
+		// Chrome-like favicon: warm outer ring, white separator, blue core.
+		rect(x, y, size, size, uimath.RGBA(0.93, 0.72, 0.25, 1), transparent, uimath.CornersAll(size/2))
+		d := size * 0.30
+		rect(x+d/2, y+d/2, size-d, size-d, uimath.RGBA(0.95, 0.95, 0.95, 1), transparent, uimath.CornersAll((size-d)/2))
+		e := size * 0.35
+		rect(x+e, y+e, size-2*e, size-2*e, uimath.RGBA(0.24, 0.49, 0.85, 1), transparent, uimath.CornersAll((size-2*e)/2))
+	case TableIconLock, TableIconUnlock:
+		shackleW := size * 0.55
+		shackleH := size * 0.42
+		sx := x + (size-shackleW)/2
+		if style.Icon == TableIconUnlock {
+			sx += size * 0.16
+		}
+		rect(sx, y, shackleW, shackleH, transparent, ink, uimath.NewCorners(shackleW/2, shackleW/2, 0, 0))
+		bh := size * 0.58
+		rect(x, y+size-bh, size, bh, transparent, ink, uimath.CornersAll(2))
+	case TableIconCopy:
+		q := size * 0.62
+		rect(x, y+size*0.12, q, q, transparent, ink, uimath.CornersAll(2))
+		rect(x+size-q, y+size-q-size*0.12, q, q, transparent, ink, uimath.CornersAll(2))
+	}
+	_ = ink
 }
