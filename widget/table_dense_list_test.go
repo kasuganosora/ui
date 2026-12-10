@@ -255,3 +255,63 @@ func TestContextMenuDenseItemHeightIsHonoredByHitTests(t *testing.T) {
 		t.Fatalf("last dense item hit = %d, want 29", got)
 	}
 }
+
+// A host that loosens its row rhythm must be able to grow the pill and the
+// status dot with it, otherwise bigger rows just contain smaller badges.
+func TestTableDenseStyleControlsBadgeHeightAndDotSize(t *testing.T) {
+	_, tb, cfg, _ := denseTable(t)
+	tb.SetGutterWidth(30)
+	tb.SetRowHeight(28)
+	badge := uimath.ColorHex("#2359A8")
+	dot := uimath.ColorHex("#60C253")
+	tb.SetStyler(func(row, col int, value string) TableCellStyle {
+		if col == -1 {
+			return TableCellStyle{Dot: dot, DotSize: 10}
+		}
+		if col == 2 {
+			return TableCellStyle{Badge: badge, BadgeHeight: 14}
+		}
+		return TableCellStyle{}
+	})
+	buf := render.NewCommandBuffer()
+	tb.Draw(buf)
+	pills, dots := 0, 0
+	for _, cmd := range buf.Commands() {
+		if cmd.Type != render.CmdRect || cmd.Rect == nil {
+			continue
+		}
+		if cmd.Rect.FillColor == badge {
+			pills++
+			if cmd.Rect.Bounds.Height != 14 {
+				t.Errorf("pill height %.0f, want 14", cmd.Rect.Bounds.Height)
+			}
+		}
+		if cmd.Rect.FillColor == dot {
+			dots++
+			if cmd.Rect.Bounds.Width != 10 {
+				t.Errorf("dot diameter %.0f, want 10", cmd.Rect.Bounds.Width)
+			}
+		}
+	}
+	if pills != 2 || dots != 2 {
+		t.Fatalf("painted %d pills / %d dots, want 2 each", pills, dots)
+	}
+	// Vertical centring follows the taller row, and consecutive pills are
+	// exactly one row apart.
+	var ys []float64
+	for _, cmd := range buf.Commands() {
+		if cmd.Type == render.CmdRect && cmd.Rect != nil && cmd.Rect.FillColor == badge {
+			ys = append(ys, float64(cmd.Rect.Bounds.Y))
+		}
+	}
+	if len(ys) != 2 {
+		t.Fatalf("pill origins %v", ys)
+	}
+	wantY := float64(tb.HeaderHeight()) + (float64(tb.RowHeight())-14)/2
+	for i, got := range ys {
+		if got != wantY+float64(i)*float64(tb.RowHeight()) {
+			t.Errorf("pill %d y %.1f, want %.1f", i, got, wantY+float64(i)*float64(tb.RowHeight()))
+		}
+	}
+	_ = cfg
+}

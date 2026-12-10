@@ -57,15 +57,17 @@ const (
 // TableStyler. A zero-alpha colour inherits the shared theme, so callers
 // only set what they actually need.
 type TableCellStyle struct {
-	TextColor uimath.Color // overrides cfg.TextColor for this cell
-	Badge     uimath.Color // rounded pill behind the cell text
-	BadgeText uimath.Color // text colour on that pill (white when unset)
-	BadgePad  float32      // horizontal padding inside the pill (default 5)
-	Dot       uimath.Color // filled dot drawn in the leading inset
-	DotOffset float32      // shifts a gutter dot's centre (col == -1)
-	Icon      TableIcon    // geometric glyph drawn in the leading inset
-	IconColor uimath.Color // primary colour of that glyph (white when unset)
-	IconSize  float32      // glyph size; 0 = min(rowHeight-4, 14)
+	TextColor   uimath.Color // overrides cfg.TextColor for this cell
+	Badge       uimath.Color // rounded pill behind the cell text
+	BadgeText   uimath.Color // text colour on that pill (white when unset)
+	BadgePad    float32      // horizontal padding inside the pill (default 5)
+	BadgeHeight float32      // pill height; 0 = line height + 2
+	Dot         uimath.Color // filled dot drawn in the leading inset
+	DotOffset   float32      // shifts a gutter dot's centre (col == -1)
+	DotSize     float32      // dot diameter; 0 = min(rowHeight*0.4, 9)
+	Icon        TableIcon    // geometric glyph drawn in the leading inset
+	IconColor   uimath.Color // primary colour of that glyph (white when unset)
+	IconSize    float32      // glyph size; 0 = min(rowHeight-4, 14)
 }
 
 // TableStyler supplies decoration for one virtualised cell. col == -1
@@ -1224,9 +1226,12 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 		if t.gutterWidth > 0 && t.styler != nil {
 			gs := t.styler(ri, -1, "")
 			if gs.Dot.A > 0 {
-				d := t.rowHeight * 0.4
-				if d > 9 {
-					d = 9
+				d := gs.DotSize
+				if d <= 0 {
+					d = t.rowHeight * 0.4
+					if d > 9 {
+						d = 9
+					}
 				}
 				buf.DrawRect(render.RectCmd{
 					Bounds:    uimath.NewRect(bounds.X+t.gutterWidth/2-d/2+gs.DotOffset, ry+(t.rowHeight-d)/2, d, d),
@@ -1262,9 +1267,12 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 					advance = sz + 4
 				}
 				if style.Dot.A > 0 {
-					d := t.rowHeight * 0.4
-					if d > 9 {
-						d = 9
+					d := style.DotSize
+					if d <= 0 {
+						d = t.rowHeight * 0.4
+						if d > 9 {
+							d = 9
+						}
 					}
 					buf.DrawRect(render.RectCmd{
 						Bounds:    uimath.NewRect(cx+inset, ry+(t.rowHeight-d)/2, d, d),
@@ -1294,7 +1302,10 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 					if bw > maxW {
 						bw = maxW
 					}
-					bh := lh + 2
+					bh := style.BadgeHeight
+					if bh <= 0 {
+						bh = lh + 2
+					}
 					if bh > t.rowHeight-2 {
 						bh = t.rowHeight - 2
 					}
