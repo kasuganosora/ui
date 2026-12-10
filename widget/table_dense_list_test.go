@@ -343,17 +343,21 @@ func TestTableCellInsetIsIndependentOfPageSpacing(t *testing.T) {
 	})
 	buf := render.NewCommandBuffer()
 	tb.Draw(buf)
-	// Fixed widths are content widths now: each gains 2*inset (16pt), and
-	// the auto column absorbs the difference. ColumnBounds is the public
-	// geometry source, so hosts no longer reconstruct colWidths().
+	// The library fits the inset by need: only columns whose measured labels
+	// cannot spare 2*inset widen, and never by more than 2*inset.
+	// ColumnBounds is the public geometry source, so hosts no longer
+	// reconstruct colWidths().
 	methodBox := tb.ColumnBounds(2)
-	if methodBox.Width != 58+16 || tb.ColumnBounds(1).Width != 246 {
-		t.Fatalf("compensated widths: method %.0f auto %.0f", methodBox.Width, tb.ColumnBounds(1).Width)
+	if methodBox.Width < 58 || methodBox.Width > 58+16 {
+		t.Fatalf("fitted method width %.0f, want 58..74", methodBox.Width)
+	}
+	if w := tb.ColumnBounds(0).Width; w < 34 || w > 34+16 {
+		t.Errorf("fitted # width %.0f, want 34..50", w)
+	}
+	if w := tb.ColumnBounds(1).Width; w < 240 || w > 290 {
+		t.Errorf("auto URL width %.0f, want 240..290", w)
 	}
 	methodX := methodBox.X
-	if methodX != 326 {
-		t.Errorf("method column x %.0f, want 326", methodX)
-	}
 	x, _, ok := probe.find("POST")
 	if !ok {
 		t.Fatal("POST cell missing")

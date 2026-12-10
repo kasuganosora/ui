@@ -2,6 +2,8 @@ package widget
 
 import (
 	"strings"
+
+	"github.com/kasuganosora/ui/core"
 	"testing"
 )
 
@@ -81,11 +83,14 @@ func TestTableColumnBoundsArePublicGeometry(t *testing.T) {
 		t.Errorf("out-of-range column should be empty, got %+v", b)
 	}
 	tb.SetCellInset(8)
-	if b := tb.ColumnBounds(0); b.X != 30 || b.Width != 50 {
-		t.Errorf("inset-compensated column %+v", b)
+	b0 := tb.ColumnBounds(0)
+	if b0.X != 30 || b0.Width < 34 || b0.Width > 34+16 {
+		t.Errorf("inset-fitted column %+v", b0)
 	}
-	if b := tb.ColumnBounds(2); b.X != 326 || b.Width != 74 {
-		t.Errorf("second fixed column %+v", b)
+	b2 := tb.ColumnBounds(2)
+	auto := tb.ColumnBounds(1)
+	if b2.Width < 58 || b2.Width > 58+16 || b2.X != auto.X+auto.Width {
+		t.Errorf("second fixed column %+v (auto %+v)", b2, auto)
 	}
 	tb.SetColumnVisible(0, false)
 	if b := tb.ColumnBounds(0); b.Width != 0 || !b.IsEmpty() {
@@ -93,5 +98,37 @@ func TestTableColumnBoundsArePublicGeometry(t *testing.T) {
 	}
 	if b := tb.ColumnBounds(1); b.X != 30 {
 		t.Errorf("hidden column shifted its neighbour: %+v", b)
+	}
+}
+
+// Inset fitting must be measured, not blanket: a wide column already has
+// room for the gutter, while a narrow column takes only its shortfall.
+func TestTableInsetCompensationIsMeasured(t *testing.T) {
+	tree := core.NewTree()
+	cfg := DefaultConfig()
+	cfg.TextRenderer = &tableTextProbe{}
+	tb := NewTable(tree, []TableColumn{
+		{ColKey: "wide", Title: "Wide", Width: 200},
+		{ColKey: "narrow", Title: "X", Width: 20},
+		{ColKey: "auto", Title: "Auto", Width: 0},
+	}, cfg)
+	tb.SetRows([][]string{{"a", "LONGCELLVALUE", "z"}})
+	bounds(tree, tb.ElementID(), 0, 0, 400, 120)
+
+	tb.SetCellInset(8)
+	wide := tb.ColumnBounds(0).Width
+	narrow := tb.ColumnBounds(1).Width
+	if wide != 200 {
+		t.Errorf("wide column grew by %.0f for no reason", wide-200)
+	}
+	if narrow <= 20 || narrow > 20+16 {
+		t.Errorf("narrow column fitted to %.0f, want 20..36", narrow)
+	}
+	// The compensation is exactly the measured shortfall, capped at 2*inset.
+	if got := tb.insetCompensationFor(1); got != narrow-20 {
+		t.Errorf("compensation %.0f disagrees with resolved width %.0f", got, narrow)
+	}
+	if got := tb.insetCompensationFor(0); got != 0 {
+		t.Errorf("wide column compensation %.0f, want 0", got)
 	}
 }

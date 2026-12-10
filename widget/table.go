@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"math"
 	"sort"
 	"strings"
 
@@ -412,13 +413,80 @@ func (t *Table) SetCellInset(v float32) {
 
 func (t *Table) CellInset() float32 { return t.cellInset }
 
-// insetCompensation is the width a fixed column gains so its declared Width
-// stays a content width after the explicit cell inset is applied.
-func (t *Table) insetCompensation() float32 {
-	if t.cellInset <= 0 {
+// insetCompensationFor widens a fixed column by exactly as much as its widest
+// label needs to keep the explicit reading gutter. Blanket compensation (2*inset
+// on every column) would steal nearly 200pt from an auto column in a 13-column
+// list, so the library measures real glyph advances and decoration space and
+// gives back only the shortfall, capped at 2*inset. Hosts therefore declare
+// the widths they measured on their design reference and let the table fit.
+func (t *Table) insetCompensationFor(ci int) float32 {
+	if t.cellInset <= 0 || ci < 0 || ci >= len(t.columns) {
 		return 0
 	}
-	return t.cellInset * 2
+	col := t.columns[ci]
+	if col.Width <= 0 {
+		return 0
+	}
+	inset := t.cellInset
+	need := MeasuredWidth(t.config, col.Title, t.config.FontSizeSm)
+	end := len(t.rows)
+	if end > 256 {
+		end = 256
+	}
+	for ri := 0; ri < end; ri++ {
+		row := t.rows[ri]
+		if ci >= len(row) {
+			continue
+		}
+		cell := row[ci]
+		advance := float32(0)
+		if t.styler != nil {
+			style := t.styler(ri, ci, cell)
+			if style.Icon != TableIconNone {
+				sz := style.IconSize
+				if sz <= 0 {
+					sz = t.rowHeight - 4
+					if sz > 14 {
+						sz = 14
+					}
+				}
+				advance = sz + 4
+			}
+			if style.Dot.A > 0 {
+				d := style.DotSize
+				if d <= 0 {
+					d = t.rowHeight * 0.4
+					if d > 9 {
+						d = 9
+					}
+				}
+				if d+5 > advance {
+					advance = d + 5
+				}
+			}
+			if style.Badge.A > 0 {
+				pad := style.BadgePad
+				if pad <= 0 {
+					pad = 5
+				}
+				if 2*pad > advance {
+					advance = 2 * pad
+				}
+			}
+		}
+		if w := MeasuredWidth(t.config, cell, t.config.FontSize) + advance; w > need {
+			need = w
+		}
+	}
+	want := need + 2*inset
+	if want <= col.Width {
+		return 0
+	}
+	extra := want - col.Width
+	if extra > 2*inset {
+		extra = 2 * inset
+	}
+	return float32(math.Round(float64(extra)))
 }
 
 // ColumnBounds returns the resolved rectangle of a column in window
@@ -1097,11 +1165,10 @@ func (t *Table) colWidths() []float32 {
 	for _, i := range visible {
 		col := t.columns[i]
 		if col.Width > 0 {
-			// Declared fixed widths are content widths. When the host sets
-			// its own cell inset the table adds that reading gutter on both
-			// sides, so widening the gutter never clips a narrow header and
-			// hosts do not have to inflate every column by hand.
-			widths[i] = col.Width + t.insetCompensation()
+			// An explicit cell inset is fitted, not charged to every column:
+			// insetCompensationFor widens only narrow columns by their
+			// measured shortfall so the gutter never clips a header.
+			widths[i] = col.Width + t.insetCompensationFor(i)
 			totalFixed += widths[i]
 		} else {
 			autoCount++
