@@ -343,8 +343,17 @@ func TestTableCellInsetIsIndependentOfPageSpacing(t *testing.T) {
 	})
 	buf := render.NewCommandBuffer()
 	tb.Draw(buf)
-	// Method column starts at 30 (gutter) + 34 + auto(278) = 342.
-	methodX := float32(342)
+	// Fixed widths are content widths now: each gains 2*inset (16pt), and
+	// the auto column absorbs the difference. ColumnBounds is the public
+	// geometry source, so hosts no longer reconstruct colWidths().
+	methodBox := tb.ColumnBounds(2)
+	if methodBox.Width != 58+16 || tb.ColumnBounds(1).Width != 246 {
+		t.Fatalf("compensated widths: method %.0f auto %.0f", methodBox.Width, tb.ColumnBounds(1).Width)
+	}
+	methodX := methodBox.X
+	if methodX != 326 {
+		t.Errorf("method column x %.0f, want 326", methodX)
+	}
 	x, _, ok := probe.find("POST")
 	if !ok {
 		t.Fatal("POST cell missing")

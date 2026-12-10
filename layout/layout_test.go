@@ -1535,3 +1535,22 @@ func TestFlexStretchLeavesRoomForCrossMargins(t *testing.T) {
 	e.Compute(200, 100)
 	expectResult(t, e, child, "child", 0, 10, 200, 80)
 }
+
+// A percent height on a column flex item resolves against the container's
+// inner height (the main axis), never its width (the cross axis). Non-square
+// containers made the old crossSize resolution visibly wrong.
+func TestFlexColumnPercentHeightUsesMainSize(t *testing.T) {
+	e := New()
+	root := e.AddNode(Style{
+		Display: DisplayFlex, FlexDirection: FlexDirectionColumn,
+		Width: Px(500), Height: Px(800),
+	})
+	a := e.AddNode(Style{Height: Pct(48), FlexGrow: 0, FlexShrink: 0})
+	b := e.AddNode(Style{Height: Px(100), FlexGrow: 0, FlexShrink: 0})
+	e.SetChildren(root, []NodeID{a, b})
+	e.AddRoot(root)
+	e.Compute(500, 800)
+
+	expectResult(t, e, a, "percent height", 0, 0, 500, 384)
+	expectResult(t, e, b, "fixed height", 0, 384, 500, 100)
+}

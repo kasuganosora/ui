@@ -518,21 +518,9 @@ func (c *Config) Leading(size float32) float32 {
 
 // Tracking returns the letter-spacing for a given size, in logical pixels.
 // Small captions get a small positive bump for legibility; large headings get
-// negative tracking so they do not read as spaced-out letters.
-func (c *Config) Tracking(size float32) float32 {
-	switch {
-	case size <= 10:
-		return size * 0.03
-	case size <= 12:
-		return size * 0.02
-	case size <= 16:
-		return 0
-	case size <= 24:
-		return -size * 0.01
-	default:
-		return -size * 0.02
-	}
-}
+// negative tracking so they do not read as spaced-out letters. The policy
+// lives in TrackingFor so the text drawer can measure with the same value.
+func (c *Config) Tracking(size float32) float32 { return TrackingFor(size) }
 
 // CaptionSize is the small-text size after Dynamic Type scaling. It never
 // drops below the 12px legibility floor, so shrinking the type scale cannot

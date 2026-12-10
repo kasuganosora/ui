@@ -412,6 +412,36 @@ func (t *Table) SetCellInset(v float32) {
 
 func (t *Table) CellInset() float32 { return t.cellInset }
 
+// insetCompensation is the width a fixed column gains so its declared Width
+// stays a content width after the explicit cell inset is applied.
+func (t *Table) insetCompensation() float32 {
+	if t.cellInset <= 0 {
+		return 0
+	}
+	return t.cellInset * 2
+}
+
+// ColumnBounds returns the resolved rectangle of a column in window
+// coordinates, including the row gutter offset and any inset compensation.
+// Hidden columns get an empty rect. Hosts should use this instead of
+// reconstructing colWidths() for hit targets, pixel guards or divider
+// sampling.
+func (t *Table) ColumnBounds(col int) uimath.Rect {
+	bounds := t.Bounds()
+	if col < 0 || col >= len(t.columns) {
+		return uimath.Rect{}
+	}
+	widths := t.colWidths()
+	x := bounds.X + t.gutterWidth
+	for _, i := range t.visibleCols() {
+		if i == col {
+			return uimath.NewRect(x, bounds.Y, widths[i], bounds.Height)
+		}
+		x += widths[i]
+	}
+	return uimath.Rect{} // hidden
+}
+
 func (t *Table) insetFor(colWidth float32) float32 {
 	inset := t.cellInset
 	if inset <= 0 {
@@ -1067,8 +1097,12 @@ func (t *Table) colWidths() []float32 {
 	for _, i := range visible {
 		col := t.columns[i]
 		if col.Width > 0 {
-			widths[i] = col.Width
-			totalFixed += col.Width
+			// Declared fixed widths are content widths. When the host sets
+			// its own cell inset the table adds that reading gutter on both
+			// sides, so widening the gutter never clips a narrow header and
+			// hosts do not have to inflate every column by hand.
+			widths[i] = col.Width + t.insetCompensation()
+			totalFixed += widths[i]
 		} else {
 			autoCount++
 		}

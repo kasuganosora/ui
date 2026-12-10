@@ -1276,6 +1276,8 @@ func (a *textDrawerAdapter) LineHeight(fontSize float32) float32 {
 	return m.Ascent + m.Descent
 }
 
+// MeasureText returns raw font metrics. Widgets that draw through emitText
+// (which applies tracking) must budget with widget.MeasuredWidth instead.
 func (a *textDrawerAdapter) MeasureText(text string, fontSize float32) float32 {
 	m := a.renderer.Measure(text, font.ShapeOptions{
 		FontID:          a.fontID,

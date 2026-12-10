@@ -123,7 +123,12 @@ func (e *Engine) layoutFlex(nodeIdx int, availWidth, availHeight float32) {
 			basis, _ = cs.Width.Resolve(mainSize)
 			basis = AdjustBoxSizing(basis, cs.BoxSizing, cPadH, cBdrH)
 		} else if !isRow && !cs.Height.IsAuto() {
-			basis, _ = cs.Height.Resolve(crossSize)
+			// In a column flex line the main axis is vertical, so a percent
+			// height resolves against the container's inner height (mainSize),
+			// not its width (crossSize). Using the width here made height:48%
+			// collapse or balloon on non-square containers and forced hosts
+			// to express vertical splits as flex-basis instead.
+			basis, _ = cs.Height.Resolve(mainSize)
 			basis = AdjustBoxSizing(basis, cs.BoxSizing, cPadV, cBdrV)
 		}
 		childBoxH := cPadH + cBdrH

@@ -49,6 +49,7 @@ type Tabs struct {
 	theme     TabTheme     // visual style: normal or card
 	placement TabPlacement // tab header position
 	size      Size         // component size
+	tabPad    float32      // per-tab horizontal padding; 0 = cfg.SpaceMD
 	addable   bool         // whether tabs can be added
 	disabled  bool         // whether all tabs are disabled
 	onAdd     func()
@@ -214,6 +215,27 @@ func (t *Tabs) OnRemove(fn func(options TabRemoveOptions)) { t.onRemove = fn }
 const tabHeaderHeight = float32(40)
 const tabCloseSize = float32(14) // width/height of close button area
 
+// SetTabPadding overrides the horizontal padding inside each tab header.
+// Tabs previously borrowed the page-level SpaceMD token, which forced hosts
+// to clone the whole Config just to squeeze a long tab strip into a pane.
+// A value <= 0 restores cfg.SpaceMD.
+func (t *Tabs) SetTabPadding(v float32) {
+	if v < 0 {
+		v = 0
+	}
+	t.tabPad = v
+	t.tree.MarkDirty(t.id)
+}
+
+func (t *Tabs) TabPadding() float32 { return t.tabPadding() }
+
+func (t *Tabs) tabPadding() float32 {
+	if t.tabPad > 0 {
+		return t.tabPad
+	}
+	return t.config.SpaceMD
+}
+
 // headerIsVertical returns true for Left/Right placements.
 func (t *Tabs) headerIsVertical() bool {
 	return t.placement == TabPlacementLeft || t.placement == TabPlacementRight
@@ -306,14 +328,15 @@ func (t *Tabs) drawHeaderBorder(buf *render.CommandBuffer, hb uimath.Rect) {
 
 func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 	cfg := t.config
+	pad := t.tabPadding()
 	tabX := hb.X
 	for i, item := range t.list {
 		active := item.Value == t.value
 
 		// Measure tab width
-		tabW := float32(len(item.Label))*cfg.FontSize*0.55 + cfg.SpaceMD*2
+		tabW := float32(len(item.Label))*cfg.FontSize*0.55 + pad*2
 		if cfg.TextRenderer != nil {
-			tabW = cfg.TextRenderer.MeasureText(item.Label, cfg.FontSize) + cfg.SpaceMD*2
+			tabW = cfg.TextRenderer.MeasureText(item.Label, cfg.FontSize) + pad*2
 		}
 		if item.Removable {
 			tabW += tabCloseSize + cfg.SpaceXS
@@ -350,14 +373,14 @@ func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) 
 				textColor = cfg.HoverColor
 			}
 
-			labelW := tabW - cfg.SpaceMD*2
+			labelW := tabW - pad*2
 			if item.Removable {
 				labelW -= tabCloseSize + cfg.SpaceXS
 			}
 
 			if cfg.TextRenderer != nil {
 				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
-				tx := tabX + cfg.SpaceMD
+				tx := tabX + pad
 				ty := hb.Y + (hb.Height-lh)/2
 				cfg.TextRenderer.DrawText(buf, item.Label, tx, ty, cfg.FontSize, labelW, textColor, 1)
 			} else {
@@ -382,7 +405,7 @@ func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) 
 
 			// Remove button
 			if item.Removable {
-				t.drawCloseButton(buf, tabX+tabW-cfg.SpaceMD-tabCloseSize, hb.Y+(hb.Height-tabCloseSize)/2, item.Value, i)
+				t.drawCloseButton(buf, tabX+tabW-pad-tabCloseSize, hb.Y+(hb.Height-tabCloseSize)/2, item.Value, i)
 			}
 		}
 
@@ -403,6 +426,7 @@ func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) 
 
 func (t *Tabs) drawVerticalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 	cfg := t.config
+	pad := t.tabPadding()
 	tabY := hb.Y
 	for i, item := range t.list {
 		active := item.Value == t.value
@@ -441,12 +465,12 @@ func (t *Tabs) drawVerticalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 
 			if cfg.TextRenderer != nil {
 				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
-				cfg.TextRenderer.DrawText(buf, item.Label, hb.X+cfg.SpaceMD, tabY+(tabH-lh)/2, cfg.FontSize, tabW-cfg.SpaceMD*2, textColor, 1)
+				cfg.TextRenderer.DrawText(buf, item.Label, hb.X+pad, tabY+(tabH-lh)/2, cfg.FontSize, tabW-pad*2, textColor, 1)
 			} else {
 				tw := float32(len(item.Label)) * cfg.FontSize * 0.55
 				th := cfg.Leading(cfg.FontSize)
 				buf.DrawRect(render.RectCmd{
-					Bounds:    uimath.NewRect(hb.X+cfg.SpaceMD, tabY+(tabH-th)/2, tw, th),
+					Bounds:    uimath.NewRect(hb.X+pad, tabY+(tabH-th)/2, tw, th),
 					FillColor: textColor,
 					Corners:   uimath.CornersAll(2),
 				}, 1, 1)
@@ -469,7 +493,7 @@ func (t *Tabs) drawVerticalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 
 			// Remove button
 			if item.Removable {
-				t.drawCloseButton(buf, hb.X+tabW-cfg.SpaceMD-tabCloseSize, tabY+(tabH-tabCloseSize)/2, item.Value, i)
+				t.drawCloseButton(buf, hb.X+tabW-pad-tabCloseSize, tabY+(tabH-tabCloseSize)/2, item.Value, i)
 			}
 		}
 
