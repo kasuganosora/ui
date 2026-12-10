@@ -7,6 +7,7 @@ package textrender
 
 import (
 	"math"
+	"unicode/utf8"
 
 	"github.com/kasuganosora/ui/font"
 	"github.com/kasuganosora/ui/font/atlas"
@@ -78,7 +79,51 @@ func (r *Renderer) DrawText(buf *render.CommandBuffer, text string, opts DrawOpt
 		return
 	}
 	runs := r.shaper.Shape(text, opts.ShapeOpts)
+	if budget := trackingBudget(text, runs, opts); budget > 0 {
+		opts.clipToTextWidth = true
+		// Positive tracking is applied per emitted glyph at rasterization,
+		// after shaping has already decided where to truncate. Shape once to
+		// learn how many glyphs the line produces, then reserve their total
+		// tracking in the shaping width budget and shape again. The second
+		// pass emits no more glyphs than the first, so the drawn run always
+		// ends inside MaxWidth (including the ellipsis).
+		shapeOpts := opts.ShapeOpts
+		shapeOpts.MaxWidth = float32(math.Max(1, float64(shapeOpts.MaxWidth-budget)))
+		runs = r.shaper.Shape(text, shapeOpts)
+	}
 	r.DrawRuns(buf, runs, opts)
+}
+
+// trackingBudget returns the extra width the rasterizer will add to a shaped
+// line through per-glyph letter spacing. Shaping measures plain font advances,
+// so a long caption with positive tracking can push its last glyph (or the
+// truncation ellipsis) past MaxWidth and into the neighbouring column.
+func trackingBudget(text string, runs []font.GlyphRun, opts DrawOptions) float32 {
+	if opts.Tracking <= 0 || opts.ShapeOpts.MaxWidth <= 0 {
+		return 0
+	}
+	var n int
+	for _, run := range runs {
+		n += len(run.Glyphs)
+	}
+	// Only a truncated line places a glyph (the ellipsis) at the width limit.
+	// Labels that fit untouched keep their original shaping pass.
+	if n >= utf8.RuneCountInString(text) {
+		return 0
+	}
+	return opts.Tracking * float32(n)
+}
+
+// insideTextWidth reports whether a glyph quad still belongs to the text box.
+// It is a last line of defence for bearings and sub-pixel overhang; the
+// tracking budget above should normally keep every glyph well inside.
+func insideTextWidth(opts DrawOptions, gx, w float32) bool {
+	maxW := opts.ShapeOpts.MaxWidth
+	if !opts.clipToTextWidth || maxW <= 0 {
+		return true
+	}
+	right := opts.OriginX + maxW + 0.5 // half-pixel tolerance for antialiasing
+	return gx <= right && gx+w <= right
 }
 
 // DrawRuns takes pre-shaped glyph runs and emits render commands.
@@ -147,10 +192,14 @@ func (r *Renderer) drawRun(buf *render.CommandBuffer, run font.GlyphRun, opts Dr
 		gx := float32(math.Floor(float64(opts.OriginX + pg.X + gm.BearingX + float32(len(instances))*opts.Tracking)))
 		gy := float32(math.Floor(float64(opts.OriginY + pg.Y - gm.BearingY)))
 		// Atlas bitmap is in physical pixels; convert to logical.
+		w := float32(entry.Region.Width) / r.dpiScale
+		if !insideTextWidth(opts, gx, w) {
+			continue
+		}
 		instances = append(instances, render.GlyphInstance{
 			X:      gx,
 			Y:      gy,
-			Width:  float32(entry.Region.Width) / r.dpiScale,
+			Width:  w,
 			Height: float32(entry.Region.Height) / r.dpiScale,
 			U0:     entry.U0,
 			V0:     entry.V0,
@@ -199,6 +248,9 @@ func (r *Renderer) drawColorRun(buf *render.CommandBuffer, run font.GlyphRun, op
 		gy := float32(math.Floor(float64(opts.OriginY + pg.Y - gm.BearingY)))
 		w := float32(entry.Region.Width) / r.dpiScale
 		h := float32(entry.Region.Height) / r.dpiScale
+		if !insideTextWidth(opts, gx, w) {
+			continue
+		}
 
 		cmd := render.ImageCmd{
 			Texture: ca.Texture(),
@@ -329,4 +381,9 @@ type DrawOptions struct {
 	// Tracking is size-specific letter spacing in logical pixels (§15).
 	// Small captions use a small positive value, large headings a negative one.
 	Tracking float32
+
+	// clipToTextWidth is set by DrawText when a tracking budget was reserved,
+	// so the emitters enforce the shaped width as a last line of defence.
+	// DrawRuns with pre-shaped runs keeps the historical, unclipped behaviour.
+	clipToTextWidth bool
 }
