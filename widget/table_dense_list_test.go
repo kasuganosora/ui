@@ -235,3 +235,23 @@ func TestTableChromeAndDividersAreIndependent(t *testing.T) {
 		}
 	}
 }
+
+// Dense menus (13 column toggles plus the row actions) must stay inside a
+// real window without removing entries. The height setter is shared by
+// layout, painting and hit testing.
+func TestContextMenuDenseItemHeightIsHonoredByHitTests(t *testing.T) {
+	tree := core.NewTree()
+	cm := NewContextMenu(tree, DefaultConfig())
+	for i := 0; i < 30; i++ {
+		cm.AddItem(ContextMenuItem{Label: "item"})
+	}
+	cm.SetItemHeight(22)
+	cm.Show(10, 10)
+	want := 30*22 + DefaultConfig().SpaceXS*2
+	if got := cm.MenuRect().Height; got != want {
+		t.Fatalf("menu height %.0f, want %.0f", got, want)
+	}
+	if got := cm.itemAt(20, 10+DefaultConfig().SpaceXS+22*29+1); got != 29 {
+		t.Fatalf("last dense item hit = %d, want 29", got)
+	}
+}

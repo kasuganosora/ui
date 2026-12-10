@@ -25,6 +25,7 @@ type ContextMenu struct {
 	x, y      float32
 	width     float32
 	highlight int
+	itemH     float32 // 0 = menuItemH; dense hosts can use a 20–24pt rhythm
 }
 
 func NewContextMenu(tree *core.Tree, cfg *Config) *ContextMenu {
@@ -144,13 +145,34 @@ const (
 	menuDivH  float32 = 9
 )
 
+// SetItemHeight makes a long menu fit a real window without dropping
+// entries. Layout, hit testing and painting all read itemHeight(), so a
+// dense menu stays clickable.
+func (cm *ContextMenu) SetItemHeight(h float32) {
+	if h < 20 {
+		h = menuItemH
+	}
+	cm.itemH = h
+	cm.syncBounds()
+	cm.tree.MarkDirty(cm.id)
+}
+
+func (cm *ContextMenu) ItemHeight() float32 { return cm.itemHeight() }
+
+func (cm *ContextMenu) itemHeight() float32 {
+	if cm.itemH > 0 {
+		return cm.itemH
+	}
+	return menuItemH
+}
+
 func (cm *ContextMenu) menuHeight() float32 {
 	total := cm.config.SpaceXS * 2
 	for _, item := range cm.items {
 		if item.Divider {
 			total += menuDivH
 		} else {
-			total += menuItemH
+			total += cm.itemHeight()
 		}
 	}
 	return total
@@ -175,7 +197,7 @@ func (cm *ContextMenu) itemAt(gx, gy float32) int {
 	}
 	y := cm.y + cm.config.SpaceXS
 	for i, item := range cm.items {
-		h := menuItemH
+		h := cm.itemHeight()
 		if item.Divider {
 			h = menuDivH
 		}
@@ -245,7 +267,7 @@ func (cm *ContextMenu) Draw(buf *render.CommandBuffer) {
 		return
 	}
 	cfg := cm.config
-	itemH, divH := menuItemH, menuDivH
+	itemH, divH := cm.itemHeight(), menuDivH
 	totalH := cm.menuHeight()
 
 	// Real blurred shadow instead of an offset rectangle (§12 materials).
