@@ -486,7 +486,7 @@ func (t *Table) insetCompensationFor(ci int) float32 {
 	if extra > 2*inset {
 		extra = 2 * inset
 	}
-	return float32(math.Round(float64(extra)))
+	return float32(math.Ceil(float64(extra)))
 }
 
 // ColumnBounds returns the resolved rectangle of a column in window
