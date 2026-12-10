@@ -100,22 +100,25 @@ func TestTableCellInsetIsBoundedByColumnWidth(t *testing.T) {
 	buf := render.NewCommandBuffer()
 	tb.Draw(buf)
 
-	for _, text := range []string{"#", "12"} {
-		_, maxW, ok := probe.find(text)
+	// The text box reserves the caption's accumulated tracking so emitText
+	// cannot draw past it. Header text uses FontSizeSm, cells use FontSize.
+	for _, tc := range []struct {
+		text string
+		size float32
+		raw  float32
+	}{
+		{"#", cfg.FontSizeSm, 24},
+		{"12", cfg.FontSize, 24},
+		{"Host", cfg.FontSizeSm, 98},
+		{"example.com", cfg.FontSize, 98},
+	} {
+		_, maxW, ok := probe.find(tc.text)
 		if !ok {
-			t.Fatalf("cell %q was not emitted", text)
+			t.Fatalf("cell %q was not emitted", tc.text)
 		}
-		if maxW != 24 {
-			t.Errorf("48px column gave %q maxWidth %.1f, want 24 (inset 12)", text, maxW)
-		}
-	}
-	for _, text := range []string{"Host", "example.com"} {
-		_, maxW, ok := probe.find(text)
-		if !ok {
-			t.Fatalf("cell %q was not emitted", text)
-		}
-		if maxW != 98 {
-			t.Errorf("130px column gave %q maxWidth %.1f, want 98 (inset 16 unchanged)", text, maxW)
+		want := tc.raw - cfg.Tracking(tc.size)*float32(len([]rune(tc.text)))
+		if maxW < want-0.01 || maxW > want+0.01 {
+			t.Errorf("cell %q maxWidth %.2f, want %.2f (inset + tracking reserve)", tc.text, maxW, want)
 		}
 	}
 }

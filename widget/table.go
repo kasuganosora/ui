@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kasuganosora/ui/core"
 	"github.com/kasuganosora/ui/event"
@@ -1134,8 +1135,20 @@ func (t *Table) updateHover(globalY float32) {
 // Note: glyph advances are logical pixels at every DPI (the font engine
 // divides physical metrics by the DPI scale), so this is a spacing issue,
 // not a DPI unit mismatch.
-func tableCellText(cfg *Config, cx, colWidth, textWidth float32, align TableColumnAlign, inset float32) (tx, maxW float32) {
+func tableCellText(cfg *Config, cx, colWidth, textWidth float32, text string, size float32, align TableColumnAlign, inset float32) (tx, maxW float32) {
 	maxW = colWidth - inset*2
+	// emitText applies size-specific tracking per glyph after the shaper has
+	// measured plain advances. Reserve that accumulation in the text box so
+	// a long caption (or its ellipsis) cannot creep into the reading gutter
+	// or onto the next column's divider.
+	if tr := cfg.Tracking(size); tr > 0 && maxW > 1 {
+		reserve := tr * float32(utf8.RuneCountInString(text))
+		if reserve >= maxW {
+			maxW = 1
+		} else {
+			maxW -= reserve
+		}
+	}
 	if maxW < 1 {
 		maxW = 1
 	}
@@ -1269,7 +1282,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				// never overlap, matching a native sortable list header.
 				align = TableAlignLeft
 			}
-			tx, maxW := tableCellText(cfg, cx, cw, tw, align, t.insetFor(cw))
+			tx, maxW := tableCellText(cfg, cx, cw, tw, col.Title, cfg.FontSizeSm, align, t.insetFor(cw))
 			emitText(cfg, buf, col.Title, tx, bounds.Y+(t.headerH-lh)/2, cfg.FontSizeSm, maxW, headerTextColor, 1, tableTextZ)
 			if sorted {
 				mark := "^"
@@ -1413,7 +1426,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				}
 				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
 				tw := cfg.TextRenderer.MeasureText(cell, cfg.FontSize)
-				tx, maxW := tableCellText(cfg, cx, cw, tw, col.Align, inset)
+				tx, maxW := tableCellText(cfg, cx, cw, tw, cell, cfg.FontSize, col.Align, inset)
 				if advance > 0 {
 					if col.Align == TableAlignLeft {
 						tx += advance
