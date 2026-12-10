@@ -62,8 +62,10 @@ type TableCellStyle struct {
 	BadgeText uimath.Color // text colour on that pill (white when unset)
 	BadgePad  float32      // horizontal padding inside the pill (default 5)
 	Dot       uimath.Color // filled dot drawn in the leading inset
+	DotOffset float32      // shifts a gutter dot's centre (col == -1)
 	Icon      TableIcon    // geometric glyph drawn in the leading inset
 	IconColor uimath.Color // primary colour of that glyph (white when unset)
+	IconSize  float32      // glyph size; 0 = min(rowHeight-4, 14)
 }
 
 // TableStyler supplies decoration for one virtualised cell. col == -1
@@ -425,6 +427,14 @@ func (t *Table) SetRowDividers(v bool) {
 // header, matching the visual affordance of a click-to-sort list header.
 func (t *Table) SetSortIndicator(v bool) {
 	t.sortIndicator = v
+	t.tree.MarkDirty(t.id)
+}
+
+// SetSort seeds the header indicator for hosts that keep the row order in
+// their own data model. It does not reorder t.rows; OnSortChange remains the
+// single source of truth for interactive sorts.
+func (t *Table) SetSort(key string, desc bool) {
+	t.sortKey, t.sortDesc = key, desc
 	t.tree.MarkDirty(t.id)
 }
 
@@ -1213,7 +1223,7 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 					d = 9
 				}
 				buf.DrawRect(render.RectCmd{
-					Bounds:    uimath.NewRect(bounds.X+t.gutterWidth/2-d/2, ry+(t.rowHeight-d)/2, d, d),
+					Bounds:    uimath.NewRect(bounds.X+t.gutterWidth/2-d/2+gs.DotOffset, ry+(t.rowHeight-d)/2, d, d),
 					FillColor: gs.Dot,
 					Corners:   uimath.CornersAll(d / 2),
 				}, 2, 1)
@@ -1235,9 +1245,12 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				inset := tableCellInset(cfg, cw)
 				advance := float32(0)
 				if style.Icon != TableIconNone {
-					sz := t.rowHeight - 4
-					if sz > 14 {
-						sz = 14
+					sz := style.IconSize
+					if sz <= 0 {
+						sz = t.rowHeight - 4
+						if sz > 14 {
+							sz = 14
+						}
 					}
 					drawTableIcon(buf, style, cx+inset, ry+(t.rowHeight-sz)/2, sz)
 					advance = sz + 4

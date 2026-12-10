@@ -143,6 +143,46 @@ func TestTableStylerDecoratesPaintedCellsOnly(t *testing.T) {
 	_ = white
 }
 
+func TestTableGutterDotOffsetIconSizeAndSeededSort(t *testing.T) {
+	_, tb, _, probe := denseTable(t)
+	tb.SetGutterWidth(30)
+	tb.SetSort("id", false)
+	tb.SetSortIndicator(true)
+	dot := uimath.ColorHex("#60C253")
+	tb.SetStyler(func(row, col int, value string) TableCellStyle {
+		if col == -1 {
+			return TableCellStyle{Dot: dot, DotOffset: 5}
+		}
+		if col == 2 {
+			return TableCellStyle{Icon: TableIconLock, IconSize: 10}
+		}
+		return TableCellStyle{}
+	})
+	buf := render.NewCommandBuffer()
+	tb.Draw(buf)
+	for _, cmd := range buf.Commands() {
+		if cmd.Type == render.CmdRect && cmd.Rect != nil && cmd.Rect.FillColor == dot {
+			want := float32(30)/2 - 9/2 + 5
+			if got := cmd.Rect.Bounds.X; got != want {
+				t.Fatalf("gutter dot x %.1f, want %.1f", got, want)
+			}
+		}
+	}
+	if _, _, ok := probe.find("^"); !ok {
+		t.Error("seeded sort did not paint the ascending caret")
+	}
+	// A 10pt icon reserves 14pt of text space; the default 14pt icon would
+	// reserve 18pt and push the text of a narrow column into its neighbour.
+	x, _, ok := probe.find("POST")
+	if !ok {
+		t.Fatal("decorated text was dropped")
+	}
+	inset := tableCellInset(tb.config, 58)
+	if x != 30+34+tb.colWidths()[1]+inset+14 {
+		t.Errorf("text origin %.1f does not follow IconSize", x)
+	}
+}
+
 func TestTableChromeAndDividersAreIndependent(t *testing.T) {
 	_, tb, cfg, probe := denseTable(t)
 	header := uimath.ColorHex("#202020")
