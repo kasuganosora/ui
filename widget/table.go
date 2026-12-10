@@ -310,6 +310,7 @@ func (t *Table) SetStripe(s bool)       { t.stripe = s }
 func (t *Table) SetBordered(b bool)     { t.bordered = b }
 func (t *Table) SetHover(h bool)        { t.hover = h }
 func (t *Table) SetRowHeight(h float32) { t.rowHeight = h }
+func (t *Table) RowHeight() float32     { return t.rowHeight }
 func (t *Table) SetSize(s Size)         { t.size = s }
 func (t *Table) SetRowKey(k string)     { t.rowKey = k }
 func (t *Table) RowKey() string         { return t.rowKey }
