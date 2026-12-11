@@ -150,6 +150,7 @@ type Table struct {
 	pageSize int
 	page     int
 	scrollY  float32
+	scrollX  float32 // horizontal offset of the column model; gutter stays put
 
 	// Hidden columns keep their place in the data model: row data, sorting and
 	// cell events still address original column indices, while geometry,
@@ -207,8 +208,9 @@ func NewTable(tree *core.Tree, columns []TableColumn, cfg *Config) *Table {
 	}
 
 	// Keyboard navigation mirrors mouse selection without stealing the
-	// cross-axis keys from a parent scroller: only Up/Down/Home/End/PageUp/
-	// PageDown are consumed here.
+	// vertical keys from a parent scroller: Up/Down/Home/End/PageUp/
+	// PageDown are consumed here, plus Left/Right only when the table has
+	// horizontal overflow to scroll.
 	tree.SetFocusable(t.id, true)
 	tree.AddHandler(t.id, event.Focus, func(e *event.Event) {
 		t.focused = true
@@ -260,6 +262,16 @@ func NewTable(tree *core.Tree, columns []TableColumn, cfg *Config) *Table {
 			t.SetCursorRow(0)
 		case event.KeyEnd:
 			t.SetCursorRow(len(t.rows) - 1)
+		case event.KeyArrowLeft:
+			if t.MaxScrollX() <= 0 {
+				return // let a parent horizontal scroller have the key
+			}
+			t.ScrollByX(-tableWheelStep)
+		case event.KeyArrowRight:
+			if t.MaxScrollX() <= 0 {
+				return
+			}
+			t.ScrollByX(tableWheelStep)
 		case event.KeyEnter:
 			if t.cursorRow >= 0 && t.onRowClick != nil {
 				t.onRowClick(RowEventContext{
@@ -284,6 +296,24 @@ func NewTable(tree *core.Tree, columns []TableColumn, cfg *Config) *Table {
 	})
 	tree.AddHandler(t.id, event.MouseClick, func(e *event.Event) {
 		t.handleClick(e.GlobalX, e.GlobalY, e.Modifiers)
+	})
+	// Horizontal wheel / trackpad panning. A vertical delta is deliberately
+	// left to the parent scroller; Shift+wheel converts it to horizontal pan
+	// for mice without a second axis. Only a consumed horizontal step stops
+	// propagation, so an ordinary wheel still scrolls the page vertically.
+	tree.AddHandler(t.id, event.MouseWheel, func(e *event.Event) {
+		dx := e.WheelDX
+		if dx == 0 && e.Modifiers.Shift && e.WheelDY != 0 {
+			dx = e.WheelDY
+		}
+		if dx == 0 {
+			return
+		}
+		before := t.scrollX
+		t.ScrollByX(dx * tableWheelStep)
+		if t.scrollX != before {
+			e.StopPropagation()
+		}
 	})
 	// Context menus open on the secondary button's *press*, not on its release.
 	// HostInput deliberately does not synthesise MouseClick for that button, so
@@ -518,7 +548,7 @@ func (t *Table) ColumnBounds(col int) uimath.Rect {
 		return uimath.Rect{}
 	}
 	widths := t.colWidths()
-	x := bounds.X + t.gutterWidth
+	x := t.columnOrigin()
 	for _, i := range t.visibleCols() {
 		if i == col {
 			return uimath.NewRect(x, bounds.Y, widths[i], bounds.Height)
@@ -893,6 +923,72 @@ func (t *Table) SetScrollY(y float32) {
 	t.scrollY = y
 }
 
+// tableWheelStep is the distance one horizontal wheel tick / arrow key pans
+// a wide list. It matches the 40–48pt step the other scrollable surfaces use.
+const tableWheelStep float32 = 48
+
+// columnOrigin is the absolute x of the first visible column. The row gutter
+// is outside the column model, so it never moves with scrollX.
+func (t *Table) columnOrigin() float32 {
+	return t.Bounds().X + t.gutterWidth - t.scrollX
+}
+
+// MaxScrollX is how far the column model can be panned: everything past the
+// table's right edge once the fixed gutter is accounted for. A table that
+// fits has no horizontal scroll range at all.
+func (t *Table) MaxScrollX() float32 {
+	extra := t.ContentWidth() - t.Bounds().Width
+	if extra < 0 {
+		return 0
+	}
+	return extra
+}
+
+func (t *Table) ScrollX() float32 { return t.scrollX }
+
+// clampScrollX keeps the pan inside the current model. Event paths use it so
+// a hit test between a resize and the next draw cannot use a stale offset.
+func (t *Table) clampScrollX() {
+	if max := t.MaxScrollX(); t.scrollX > max {
+		t.scrollX = max
+	}
+}
+
+// SetScrollX is a programmatic horizontal jump. It clamps to [0, MaxScrollX]
+// so a resize that removes the overflow cannot leave the list panned into
+// empty space.
+func (t *Table) SetScrollX(x float32) {
+	t.scrollX = clampScrollValue(x, 0, t.MaxScrollX())
+	t.tree.MarkDirty(t.id)
+}
+
+// ScrollByX applies a relative gesture delta in points.
+func (t *Table) ScrollByX(delta float32) { t.SetScrollX(t.scrollX + delta) }
+
+// HandleWheel is the user-gesture entry point for horizontal scrolling. A
+// positive delta pans toward later columns; vertical deltas belong to the
+// parent scroller and are handled by the MouseWheel handler instead.
+func (t *Table) HandleWheel(dx float32) { t.ScrollByX(dx * tableWheelStep) }
+
+// EnsureColumnVisible pans the minimum amount needed to bring one column
+// fully inside the column viewport. Hidden columns are ignored. Hosts call
+// this after showing a column from a visibility menu so the new tail is not
+// silently off screen.
+func (t *Table) EnsureColumnVisible(col int) {
+	r := t.ColumnBounds(col)
+	if r.Width <= 0 {
+		return
+	}
+	b := t.Bounds()
+	left := b.X + t.gutterWidth
+	right := b.X + b.Width
+	if r.X < left {
+		t.SetScrollX(t.scrollX - (left - r.X))
+	} else if r.X+r.Width > right {
+		t.SetScrollX(t.scrollX + (r.X + r.Width - right))
+	}
+}
+
 func (t *Table) SetPageSize(n int) {
 	if n < 0 {
 		n = 0
@@ -955,12 +1051,13 @@ func (t *Table) visibleSpan() (start, end int) {
 }
 
 func (t *Table) sortAt(gx float32) {
+	t.clampScrollX()
 	bounds := t.Bounds()
 	if gx < bounds.X || gx >= bounds.X+bounds.Width {
 		return // an overflowing tail column is clipped, not clickable
 	}
 	widths := t.colWidths()
-	x := bounds.X + t.gutterWidth
+	x := t.columnOrigin()
 	col := -1
 	for _, i := range t.visibleCols() {
 		w := widths[i]
@@ -1067,6 +1164,7 @@ func (t *Table) syncSelection() {
 // rowAt resolves a pointer position to a data row and column. It returns
 // (-1, -1) for the header, the area below the last row, and empty regions.
 func (t *Table) rowAt(gx, gy float32) (int, int) {
+	t.clampScrollX()
 	bounds := t.Bounds()
 	if gx < bounds.X || gx >= bounds.X+bounds.Width ||
 		gy < bounds.Y || gy >= bounds.Y+bounds.Height {
@@ -1082,7 +1180,7 @@ func (t *Table) rowAt(gx, gy float32) (int, int) {
 		return -1, -1
 	}
 	colIdx := -1
-	rx := gx - bounds.X - t.gutterWidth
+	rx := gx - t.columnOrigin()
 	cx := float32(0)
 	widths := t.colWidths()
 	for _, ci := range t.visibleCols() {
@@ -1245,13 +1343,23 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 	visible := t.visibleCols()
 	// MinWidth can make the model wider than the viewport. Push a scissor so
 	// a tail column (or a long cell inside a partially visible column) is cut
-	// at the table edge instead of painting over its neighbours. Ordinary
-	// tables that fit emit exactly the same commands as before.
+	// at the table edge instead of painting over its neighbours, and so a
+	// scrolled-away leading column cannot paint into the fixed row gutter.
+	// Ordinary tables that fit emit exactly the same commands as before.
 	contentW := t.gutterWidth
 	for _, i := range visible {
 		contentW += colWidths[i]
 	}
-	if contentW > bounds.Width+0.5 {
+	// A resize can remove the overflow while scrollX is still panned. Clamp
+	// here (the one place that always runs after a layout) so the column
+	// origin never reports empty space to the right of the model.
+	if maxX := contentW - bounds.Width; maxX <= 0 {
+		t.scrollX = 0
+	} else if t.scrollX > maxX {
+		t.scrollX = maxX
+	}
+	overflow := contentW > bounds.Width+0.5
+	if overflow {
 		buf.PushClip(bounds)
 		defer buf.PopClip()
 	}
@@ -1309,9 +1417,16 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 		}, 1, 1)
 	}
 
-	// Header text
+	// Header text. A scrolled-away leading column is clipped to the column
+	// viewport, not just to the table bounds, so it cannot paint over the
+	// fixed status gutter.
+	colView := uimath.NewRect(bounds.X+t.gutterWidth, bounds.Y,
+		bounds.Width-t.gutterWidth, bounds.Height)
 	headerTextColor := cfg.TextSecondaryColor
-	cx := bounds.X + t.gutterWidth
+	cx := t.columnOrigin()
+	if overflow && t.gutterWidth > 0 {
+		buf.PushClip(colView)
+	}
 	for pos, i := range visible {
 		col := t.columns[i]
 		cw := colWidths[i]
@@ -1347,6 +1462,9 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 			}, 2, 1)
 		}
 		cx += cw
+	}
+	if overflow && t.gutterWidth > 0 {
+		buf.PopClip()
 	}
 
 	// Header bottom border
@@ -1430,7 +1548,10 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 
 		// Cell text. Iterate visible column indices so a hidden column does
 		// not shift the remaining cells into the wrong geometry.
-		cx = bounds.X + t.gutterWidth
+		cx = t.columnOrigin()
+		if overflow && t.gutterWidth > 0 {
+			buf.PushClip(colView)
+		}
 		for pos, ci := range visible {
 			col := t.columns[ci]
 			cw := colWidths[ci]
@@ -1531,6 +1652,9 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 				}, 2, 1)
 			}
 			cx += cw
+		}
+		if overflow && t.gutterWidth > 0 {
+			buf.PopClip()
 		}
 	}
 }
