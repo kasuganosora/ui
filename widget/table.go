@@ -35,6 +35,7 @@ type TableColumn struct {
 	ColKey   string           // column key for data mapping
 	Title    string           // column header text
 	Width    float32          // column width, 0 = auto
+	MinWidth float32          // resolved width floor; 0 = library default
 	Align    TableColumnAlign // horizontal alignment
 	Fixed    TableColumnFixed // fixed column position
 	Ellipsis bool             // text overflow ellipsis
@@ -490,8 +491,24 @@ func (t *Table) insetCompensationFor(ci int) float32 {
 	return float32(math.Ceil(float64(extra)))
 }
 
+// ContentWidth is the resolved width of the gutter plus every visible
+// column. It can exceed Bounds().Width when a column declares MinWidth:
+// the surplus is clipped at the table's right edge instead of squeezing the
+// declared column, so a native-style wide list scrolls/overflows horizontally.
+func (t *Table) ContentWidth() float32 {
+	widths := t.colWidths()
+	w := t.gutterWidth
+	for _, i := range t.visibleCols() {
+		w += widths[i]
+	}
+	return w
+}
+
 // ColumnBounds returns the resolved rectangle of a column in window
-// coordinates, including the row gutter offset and any inset compensation.
+// coordinates, including the row gutter offset, any inset compensation and
+// any MinWidth floor. It reports the full model geometry even for a column
+// whose right half is clipped by an overflowing table; use ContentWidth()
+// and the table bounds to decide whether a column is on screen.
 // Hidden columns get an empty rect. Hosts should use this instead of
 // reconstructing colWidths() for hit targets, pixel guards or divider
 // sampling.
@@ -938,8 +955,12 @@ func (t *Table) visibleSpan() (start, end int) {
 }
 
 func (t *Table) sortAt(gx float32) {
+	bounds := t.Bounds()
+	if gx < bounds.X || gx >= bounds.X+bounds.Width {
+		return // an overflowing tail column is clipped, not clickable
+	}
 	widths := t.colWidths()
-	x := t.Bounds().X + t.gutterWidth
+	x := bounds.X + t.gutterWidth
 	col := -1
 	for _, i := range t.visibleCols() {
 		w := widths[i]
@@ -1047,7 +1068,8 @@ func (t *Table) syncSelection() {
 // (-1, -1) for the header, the area below the last row, and empty regions.
 func (t *Table) rowAt(gx, gy float32) (int, int) {
 	bounds := t.Bounds()
-	if gy < bounds.Y || gy >= bounds.Y+bounds.Height {
+	if gx < bounds.X || gx >= bounds.X+bounds.Width ||
+		gy < bounds.Y || gy >= bounds.Y+bounds.Height {
 		return -1, -1
 	}
 	if gy < bounds.Y+t.headerH {
@@ -1182,6 +1204,9 @@ func (t *Table) colWidths() []float32 {
 			// insetCompensationFor widens only narrow columns by their
 			// measured shortfall so the gutter never clips a header.
 			widths[i] = col.Width + t.insetCompensationFor(i)
+			if col.MinWidth > widths[i] {
+				widths[i] = col.MinWidth
+			}
 			totalFixed += widths[i]
 		} else {
 			autoCount++
@@ -1195,6 +1220,13 @@ func (t *Table) colWidths() []float32 {
 		for _, i := range visible {
 			if t.columns[i].Width <= 0 {
 				widths[i] = autoW
+				// A host that measures its reference frame can insist on a
+				// readable URL (or message) column. The surplus is not taken
+				// from the other columns: the tail runs past Bounds().Width
+				// and Draw clips it at the table's right edge.
+				if min := t.columns[i].MinWidth; min > widths[i] {
+					widths[i] = min
+				}
 			}
 		}
 	}
@@ -1211,6 +1243,18 @@ func (t *Table) Draw(buf *render.CommandBuffer) {
 	cfg := t.config
 	colWidths := t.colWidths()
 	visible := t.visibleCols()
+	// MinWidth can make the model wider than the viewport. Push a scissor so
+	// a tail column (or a long cell inside a partially visible column) is cut
+	// at the table edge instead of painting over its neighbours. Ordinary
+	// tables that fit emit exactly the same commands as before.
+	contentW := t.gutterWidth
+	for _, i := range visible {
+		contentW += colWidths[i]
+	}
+	if contentW > bounds.Width+0.5 {
+		buf.PushClip(bounds)
+		defer buf.PopClip()
+	}
 	totalH := t.TotalHeight()
 	if totalH > bounds.Height {
 		totalH = bounds.Height
