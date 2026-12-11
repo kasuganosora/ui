@@ -26,6 +26,8 @@ type Input struct {
 	blinkReset   int64 // UnixMilli timestamp of last edit (forces cursor visible)
 
 	size              Size
+	fontOverride      float32 // 0 = cfg.SizeFontSize(size)
+	contentInset      float32 // 0 = cfg.SpaceSM; text-to-edge reading margin
 	status            Status
 	clearable         bool
 	maxLength         int // 0 = unlimited
@@ -91,8 +93,8 @@ func NewInput(tree *core.Tree, cfg *Config) *Input {
 		// Check if click is on clear button
 		if inp.clearable && inp.value != "" && !inp.readonly {
 			b := inp.Bounds()
-			clearBtnSize := cfg.SizeFontSize(inp.size)
-			clearX := b.X + b.Width - cfg.SpaceSM - clearBtnSize
+			clearBtnSize := inp.FontSize()
+			clearX := b.X + b.Width - inp.ContentInset() - clearBtnSize
 			if e.X >= clearX && e.X <= clearX+clearBtnSize {
 				inp.value = ""
 				inp.cursorPos = 0
@@ -345,6 +347,45 @@ func (inp *Input) OnChange(fn func(string)) {
 func (inp *Input) SetSize(s Size) {
 	inp.size = s
 	inp.style.Height = layout.Px(inp.config.SizeHeight(s))
+}
+
+// SetFontSize overrides the size-token font for the input's text,
+// placeholder, cursor metrics and hit tests. A value <= 0 restores the size
+// token.
+func (inp *Input) SetFontSize(size float32) {
+	if size < 0 {
+		size = 0
+	}
+	inp.fontOverride = size
+	inp.tree.MarkDirty(inp.id)
+}
+
+func (inp *Input) FontSize() float32 {
+	if inp.fontOverride > 0 {
+		return inp.fontOverride
+	}
+	return inp.config.SizeFontSize(inp.size)
+}
+
+// SetContentInset overrides the horizontal margin between the input bounds
+// and its text. A value <= 0 restores cfg.SpaceSM.
+func (inp *Input) SetContentInset(v float32) {
+	if v < 0 {
+		v = 0
+	}
+	inp.contentInset = v
+	inp.style.Padding = layout.EdgeValues{
+		Left:  layout.Px(inp.ContentInset()),
+		Right: layout.Px(inp.ContentInset()),
+	}
+	inp.tree.MarkDirty(inp.id)
+}
+
+func (inp *Input) ContentInset() float32 {
+	if inp.contentInset > 0 {
+		return inp.contentInset
+	}
+	return inp.config.SpaceSM
 }
 
 func (inp *Input) SetStatus(s Status)        { inp.status = s }
@@ -610,7 +651,7 @@ func (inp *Input) deleteForward() {
 // hitTestChar returns the rune index closest to the given x coordinate (element-local).
 func (inp *Input) hitTestChar(localX float32) int {
 	bounds := inp.Bounds()
-	padLeft := inp.config.SpaceSM
+	padLeft := inp.ContentInset()
 	relX := localX - bounds.X - padLeft
 	if relX <= 0 {
 		return 0
@@ -642,10 +683,11 @@ func (inp *Input) hitTestChar(localX float32) int {
 
 func (inp *Input) measureRunes(runes []rune) float32 {
 	cfg := inp.config
+	fs := inp.FontSize()
 	if cfg.TextRenderer != nil {
-		return cfg.TextRenderer.MeasureText(string(runes), cfg.FontSize)
+		return cfg.TextRenderer.MeasureText(string(runes), fs)
 	}
-	return float32(len(runes)) * cfg.FontSize * 0.55
+	return float32(len(runes)) * fs * 0.55
 }
 
 // cursorX returns the X offset of the cursor within the text area.
@@ -674,14 +716,14 @@ func (inp *Input) updateIMEPosition() {
 		return
 	}
 	bounds := inp.Bounds()
-	padLeft := cfg.SpaceSM
+	padLeft := inp.ContentInset()
 	cx := bounds.X + padLeft + inp.cursorX()
 
 	var lh float32
 	if cfg.TextRenderer != nil {
-		lh = cfg.TextRenderer.LineHeight(cfg.FontSize)
+		lh = cfg.TextRenderer.LineHeight(inp.FontSize())
 	} else {
-		lh = cfg.Leading(cfg.FontSize)
+		lh = cfg.Leading(inp.FontSize())
 	}
 	cy := bounds.Y + (bounds.Height-lh)/2
 
@@ -695,7 +737,7 @@ func (inp *Input) Draw(buf *render.CommandBuffer) {
 	}
 
 	cfg := inp.config
-	fontSize := cfg.SizeFontSize(inp.size)
+	fontSize := inp.FontSize()
 	elem := inp.Element()
 	focused := elem != nil && elem.IsFocused()
 	hovered := elem != nil && elem.IsHovered()
@@ -725,9 +767,9 @@ func (inp *Input) Draw(buf *render.CommandBuffer) {
 		Corners:     uimath.CornersAll(cfg.BorderRadius),
 	}, 0, 1)
 
-	padLeft := cfg.SpaceSM
+	padLeft := inp.ContentInset()
 	// Reserve space on right for clear button and/or limit counter
-	padRight := cfg.SpaceSM
+	padRight := inp.ContentInset()
 	rightExtra := float32(0)
 
 	// Clear button area

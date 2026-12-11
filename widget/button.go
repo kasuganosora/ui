@@ -64,12 +64,14 @@ type Button struct {
 	pressed  bool
 	block    bool
 
-	theme   ButtonTheme
-	size    Size
-	shape   ButtonShape
-	align   ButtonAlign
-	ghost   bool
-	loading bool
+	theme        ButtonTheme
+	size         Size
+	fontOverride float32 // 0 = cfg.SizeFontSize(size)
+	labelInset   float32 // 0 = cfg.SpaceSM; label-to-edge reading margin
+	shape        ButtonShape
+	align        ButtonAlign
+	ghost        bool
+	loading      bool
 
 	onClick func()
 	icon    string
@@ -178,6 +180,43 @@ func (b *Button) SetTheme(t ButtonTheme) {
 func (b *Button) SetSize(s Size) {
 	b.size = s
 	b.style.Height = layout.Px(b.config.SizeHeight(s))
+}
+
+// SetFontSize overrides the size-token font for this button's label. Dense
+// chrome (sidebars, pane labels) needs a caption-sized label without
+// cloning the whole page Config. A value <= 0 restores the size token.
+func (b *Button) SetFontSize(size float32) {
+	if size < 0 {
+		size = 0
+	}
+	b.fontOverride = size
+	b.tree.MarkDirty(b.id)
+}
+
+func (b *Button) FontSize() float32 {
+	if b.fontOverride > 0 {
+		return b.fontOverride
+	}
+	return b.config.SizeFontSize(b.size)
+}
+
+// SetLabelInset overrides the horizontal margin between the button bounds
+// and its label. Dense chrome needs a wider reading gutter than the page's
+// SpaceSM token without cloning the whole Config. A value <= 0 restores the
+// token, so callers can also ask for a flush-left label.
+func (b *Button) SetLabelInset(v float32) {
+	if v < 0 {
+		v = 0
+	}
+	b.labelInset = v
+	b.tree.MarkDirty(b.id)
+}
+
+func (b *Button) LabelInset() float32 {
+	if b.labelInset > 0 {
+		return b.labelInset
+	}
+	return b.config.SpaceSM
 }
 
 func (b *Button) SetShape(s ButtonShape) {
@@ -387,7 +426,8 @@ func (b *Button) Draw(buf *render.CommandBuffer) {
 	}
 
 	cfg := b.config
-	fontSize := cfg.SizeFontSize(b.size)
+	fontSize := b.FontSize()
+	inset := b.LabelInset()
 
 	// Background
 	bg := b.bgColor()
@@ -496,12 +536,12 @@ func (b *Button) Draw(buf *render.CommandBuffer) {
 			tx := bounds.X + (bounds.Width-tw)/2
 			switch b.align {
 			case ButtonAlignLeft:
-				tx = bounds.X + cfg.SpaceSM
+				tx = bounds.X + inset
 			case ButtonAlignRight:
-				tx = bounds.X + bounds.Width - cfg.SpaceSM - tw
+				tx = bounds.X + bounds.Width - inset - tw
 			}
 			ty := bounds.Y + (bounds.Height-lh)/2
-			maxW := bounds.Width - cfg.SpaceSM*2
+			maxW := bounds.Width - inset*2
 			cfg.TextRenderer.DrawText(buf, displayLabel, tx, ty, fontSize, maxW, b.textColor(), 1)
 		} else {
 			textW := float32(len(displayLabel)) * fontSize * 0.55

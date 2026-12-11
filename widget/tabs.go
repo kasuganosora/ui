@@ -46,15 +46,16 @@ type Tabs struct {
 	value  string           // active tab value
 	tabIDs []core.ElementID // element IDs for clickable tab headers
 
-	theme     TabTheme     // visual style: normal or card
-	placement TabPlacement // tab header position
-	size      Size         // component size
-	tabPad    float32      // per-tab horizontal padding; 0 = cfg.SpaceMD
-	addable   bool         // whether tabs can be added
-	disabled  bool         // whether all tabs are disabled
-	onAdd     func()
-	onRemove  func(options TabRemoveOptions) // called on tab remove
-	onChange  func(value string)             // called on tab change
+	theme        TabTheme     // visual style: normal or card
+	placement    TabPlacement // tab header position
+	size         Size         // component size
+	fontOverride float32      // 0 = cfg.FontSize; caption-sized chrome tabs
+	tabPad       float32      // per-tab horizontal padding; 0 = cfg.SpaceMD
+	addable      bool         // whether tabs can be added
+	disabled     bool         // whether all tabs are disabled
+	onAdd        func()
+	onRemove     func(options TabRemoveOptions) // called on tab remove
+	onChange     func(value string)             // called on tab change
 
 	addBtnID core.ElementID // element for the "+" button (0 if not addable)
 }
@@ -215,6 +216,23 @@ func (t *Tabs) OnRemove(fn func(options TabRemoveOptions)) { t.onRemove = fn }
 const tabHeaderHeight = float32(40)
 const tabCloseSize = float32(14) // width/height of close button area
 
+// SetFontSize overrides the size-token font used for tab labels and their
+// measured widths. A value <= 0 restores cfg.FontSize.
+func (t *Tabs) SetFontSize(size float32) {
+	if size < 0 {
+		size = 0
+	}
+	t.fontOverride = size
+	t.tree.MarkDirty(t.id)
+}
+
+func (t *Tabs) FontSize() float32 {
+	if t.fontOverride > 0 {
+		return t.fontOverride
+	}
+	return t.config.FontSize
+}
+
 // SetTabPadding overrides the horizontal padding inside each tab header.
 // Tabs previously borrowed the page-level SpaceMD token, which forced hosts
 // to clone the whole Config just to squeeze a long tab strip into a pane.
@@ -329,14 +347,15 @@ func (t *Tabs) drawHeaderBorder(buf *render.CommandBuffer, hb uimath.Rect) {
 func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 	cfg := t.config
 	pad := t.tabPadding()
+	fs := t.FontSize()
 	tabX := hb.X
 	for i, item := range t.list {
 		active := item.Value == t.value
 
 		// Measure tab width
-		tabW := float32(len(item.Label))*cfg.FontSize*0.55 + pad*2
+		tabW := float32(len(item.Label))*fs*0.55 + pad*2
 		if cfg.TextRenderer != nil {
-			tabW = cfg.TextRenderer.MeasureText(item.Label, cfg.FontSize) + pad*2
+			tabW = cfg.TextRenderer.MeasureText(item.Label, fs) + pad*2
 		}
 		if item.Removable {
 			tabW += tabCloseSize + cfg.SpaceXS
@@ -379,13 +398,13 @@ func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) 
 			}
 
 			if cfg.TextRenderer != nil {
-				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
+				lh := cfg.TextRenderer.LineHeight(fs)
 				tx := tabX + pad
 				ty := hb.Y + (hb.Height-lh)/2
-				cfg.TextRenderer.DrawText(buf, item.Label, tx, ty, cfg.FontSize, labelW, textColor, 1)
+				cfg.TextRenderer.DrawText(buf, item.Label, tx, ty, fs, labelW, textColor, 1)
 			} else {
-				textW := float32(len(item.Label)) * cfg.FontSize * 0.55
-				textH := cfg.Leading(cfg.FontSize)
+				textW := float32(len(item.Label)) * fs * 0.55
+				textH := cfg.Leading(fs)
 				tx := tabX + (tabW-textW)/2
 				ty := hb.Y + (hb.Height-textH)/2
 				buf.DrawRect(render.RectCmd{
@@ -427,6 +446,7 @@ func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) 
 func (t *Tabs) drawVerticalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 	cfg := t.config
 	pad := t.tabPadding()
+	fs := t.FontSize()
 	tabY := hb.Y
 	for i, item := range t.list {
 		active := item.Value == t.value
@@ -464,11 +484,11 @@ func (t *Tabs) drawVerticalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 			}
 
 			if cfg.TextRenderer != nil {
-				lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
-				cfg.TextRenderer.DrawText(buf, item.Label, hb.X+pad, tabY+(tabH-lh)/2, cfg.FontSize, tabW-pad*2, textColor, 1)
+				lh := cfg.TextRenderer.LineHeight(fs)
+				cfg.TextRenderer.DrawText(buf, item.Label, hb.X+pad, tabY+(tabH-lh)/2, fs, tabW-pad*2, textColor, 1)
 			} else {
-				tw := float32(len(item.Label)) * cfg.FontSize * 0.55
-				th := cfg.Leading(cfg.FontSize)
+				tw := float32(len(item.Label)) * fs * 0.55
+				th := cfg.Leading(fs)
 				buf.DrawRect(render.RectCmd{
 					Bounds:    uimath.NewRect(hb.X+pad, tabY+(tabH-th)/2, tw, th),
 					FillColor: textColor,
@@ -577,11 +597,12 @@ func (t *Tabs) drawCloseButton(buf *render.CommandBuffer, x, y float32, value st
 // drawAddButton draws the "+" add-tab button.
 func (t *Tabs) drawAddButton(buf *render.CommandBuffer, x, y, w, h float32) {
 	cfg := t.config
+	fs := t.FontSize()
 	clr := uimath.ColorHex("#8b8b8b")
 
 	if cfg.TextRenderer != nil {
-		lh := cfg.TextRenderer.LineHeight(cfg.FontSize)
-		cfg.TextRenderer.DrawText(buf, "+", x+(w-cfg.FontSize*0.55)/2, y+(h-lh)/2, cfg.FontSize, w, clr, 1)
+		lh := cfg.TextRenderer.LineHeight(fs)
+		cfg.TextRenderer.DrawText(buf, "+", x+(w-fs*0.55)/2, y+(h-lh)/2, fs, w, clr, 1)
 	} else {
 		// Draw "+" as two crossing rects
 		cx := x + w/2
