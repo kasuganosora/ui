@@ -6,6 +6,7 @@
 package textrender
 
 import (
+	"fmt"
 	"math"
 	"unicode/utf8"
 
@@ -31,6 +32,11 @@ type Renderer struct {
 
 	// Batched keepAlive: only call every N glyph misses to reduce overhead
 	missCount int
+
+	// formatErr is set when Options.SDF disagrees with the atlas format. The
+	// renderer then refuses to emit glyphs instead of drawing with mismatched
+	// encode/decode semantics (the failure mode that produced chipped text).
+	formatErr error
 }
 
 // Engine is the subset of font.Engine needed by the renderer.
@@ -61,6 +67,12 @@ func New(opts Options) *Renderer {
 	if dpi <= 0 {
 		dpi = 1.0
 	}
+	var formatErr error
+	if opts.Atlas != nil && opts.SDF != opts.Atlas.SDF() {
+		formatErr = fmt.Errorf("textrender: SDF=%v but atlas expects SDF=%v; "+
+			"configure textrender.Options.SDF and atlas.Options.SDF together",
+			opts.SDF, opts.Atlas.SDF())
+	}
 	return &Renderer{
 		engine:     opts.Manager.Engine(),
 		shaper:     font.NewShaper(opts.Manager),
@@ -70,8 +82,13 @@ func New(opts Options) *Renderer {
 		keepAlive:  opts.KeepAlive,
 		colorFonts: make(map[font.ID]bool),
 		colorBack:  opts.Backend,
+		formatErr:  formatErr,
 	}
 }
+
+// FormatError reports a renderer/atlas glyph-format mismatch. A non-nil value
+// means no glyphs will be emitted; callers should surface it at startup.
+func (r *Renderer) FormatError() error { return r.formatErr }
 
 // DrawText shapes text and emits render commands into the command buffer.
 func (r *Renderer) DrawText(buf *render.CommandBuffer, text string, opts DrawOptions) {
@@ -264,6 +281,9 @@ func (r *Renderer) drawColorRun(buf *render.CommandBuffer, run font.GlyphRun, op
 
 // ensureGlyph checks the SDF atlas and rasterizes on cache miss.
 func (r *Renderer) ensureGlyph(fontID font.ID, glyphID font.GlyphID, size float32) *atlas.GlyphEntry {
+	if r.formatErr != nil {
+		return nil
+	}
 	key := atlas.MakeKey(fontID, glyphID, size)
 
 	if entry := r.atlas.Lookup(key); entry != nil {
@@ -317,6 +337,9 @@ func (r *Renderer) ensureColorGlyph(fontID font.ID, glyphID font.GlyphID, size f
 // Upload uploads dirty atlas regions to the GPU.
 // Call once per frame after all DrawText calls and before rendering.
 func (r *Renderer) Upload() error {
+	if r.formatErr != nil {
+		return r.formatErr
+	}
 	if err := r.atlas.Upload(); err != nil {
 		return err
 	}

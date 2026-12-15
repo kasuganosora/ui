@@ -7,7 +7,7 @@ package metal
 //   - Shared helpers: srgbToLinear(), roundedRectSDF()
 //   - Rect pipeline: rectVertex + rectFragment (SDF rounded rects)
 //   - Shadow pipeline: shadowVertex + shadowFragment (gaussian box shadow)
-//   - Textured pipeline: texturedVertex + textFragment (SDF text atlas, R8)
+//   - Textured pipeline: texturedVertex + textFragment (grayscale coverage atlas, R8)
 //   - Image pipeline: texturedVertex + imageFragment (RGBA/BGRA texture)
 //
 // NDC coordinate system: Metal uses Y-up clip space, so ndcY = 1 - (y/logH)*2.
@@ -194,19 +194,18 @@ vertex TexturedVarying texturedVertex(TexturedVertexIn in [[stage_in]]) {
     return out;
 }
 
-// textFragment: SDF text rendering using an R8 glyph atlas.
-// The R8 texture encodes a signed distance field.
-// Alpha is derived from the SDF value with sub-pixel AA.
+// textFragment: grayscale coverage text rendering using an R8 glyph atlas.
+// The rasterizers (FreeType FT_RENDER_MODE_NORMAL and the pure Go outline
+// engine) emit an 8-bit coverage mask, not a signed distance field. The
+// sampled value IS the coverage: thresholding it around 0.5 would throw away
+// the antialiasing and leave thin, chipped strokes. Matches text.frag.glsl.
 fragment float4 textFragment(
     TexturedVarying   in  [[stage_in]],
     texture2d<float>  tex [[texture(0)]],
     sampler           smp [[sampler(0)]])
 {
-    float sdf = tex.sample(smp, in.uv).r;
-    // smoothstep AA over 0.5 (the SDF boundary)
-    float aa    = fwidth(sdf) * 0.5;
-    float alpha = smoothstep(0.5 - aa, 0.5 + aa, sdf);
-    return float4(in.color.rgb, in.color.a * alpha);
+    float coverage = tex.sample(smp, in.uv).r;
+    return float4(in.color.rgb, in.color.a * coverage);
 }
 
 // imageFragment: RGBA/BGRA texture rendering (images, icons, etc.).

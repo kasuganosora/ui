@@ -34,7 +34,7 @@ var texturedVertSPV []byte
 //go:embed shaders/textured.frag.spv
 var texturedFragSPV []byte
 
-// textFragSPV contains the compiled SPIR-V for the SDF text fragment shader.
+// textFragSPV contains the compiled SPIR-V for the coverage text fragment shader.
 //
 //go:embed shaders/text.frag.spv
 var textFragSPV []byte

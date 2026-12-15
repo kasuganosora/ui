@@ -2,6 +2,7 @@ package atlas
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/kasuganosora/ui/font"
 	"github.com/kasuganosora/ui/render"
@@ -56,9 +57,11 @@ type Atlas struct {
 	// Maximum texture dimension for growth
 	maxSize int
 
-	// SDF mode
-	sdf   bool
-	color bool // True if this is an RGBA color atlas
+	// SDF mode: the atlas declares the glyph format it accepts. All backends
+	// sample R8 as coverage, so SDF input is decoded to coverage on insertion.
+	sdf              bool
+	color            bool // True if this is an RGBA color atlas
+	formatMismatches atomic.Uint64
 }
 
 // Options for creating an atlas.
@@ -129,8 +132,18 @@ func (a *Atlas) Lookup(key GlyphKey) *GlyphEntry {
 	return entry
 }
 
+// SDF reports the glyph format this atlas accepts. textrender uses it as the
+// single source of truth when asking a font engine to rasterize.
+func (a *Atlas) SDF() bool { return a.sdf }
+
+// FormatMismatches counts glyphs rejected because their bitmap format did not
+// match the atlas format. Non-zero means the renderer/engine was configured
+// inconsistently, not an atlas-space problem.
+func (a *Atlas) FormatMismatches() uint64 { return a.formatMismatches.Load() }
+
 // Insert adds a rasterized glyph to the atlas.
-// Returns the entry on success, or nil if the atlas is full (after attempting eviction).
+// Returns the entry on success, or nil if the atlas is full (after attempting
+// eviction) or the bitmap format does not match the atlas format.
 func (a *Atlas) Insert(key GlyphKey, bitmap font.GlyphBitmap, metrics font.GlyphMetrics) *GlyphEntry {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -139,6 +152,14 @@ func (a *Atlas) Insert(key GlyphKey, bitmap font.GlyphBitmap, metrics font.Glyph
 	if entry, ok := a.glyphs[key]; ok {
 		entry.lastUsedFrame = a.currentFrame
 		return entry
+	}
+
+	// A coverage bitmap in an SDF atlas (or vice versa) would be decoded with
+	// the wrong shader semantics. Reject it instead of drawing garbled glyphs.
+	// Color emoji atlases are always RGBA coverage and exempt.
+	if !bitmap.Color && bitmap.SDF != a.sdf {
+		a.formatMismatches.Add(1)
+		return nil
 	}
 
 	region, ok := a.packer.Pack(bitmap.Width, bitmap.Height)
@@ -181,15 +202,21 @@ func (a *Atlas) blitBitmap(region Region, bitmap font.GlyphBitmap) {
 	if bitmap.Color {
 		srcBPP = 4
 	}
+	// SDF input is decoded once, here, so the GPU texture always holds the
+	// coverage format all backends sample.
+	srcData := bitmap.Data
+	if bitmap.SDF && !bitmap.Color {
+		srcData = decodeSDFToCoverage(bitmap.Data, bitmap.Width, bitmap.Height)
+	}
 	for y := 0; y < bitmap.Height && y < region.Height; y++ {
 		srcOffset := y * bitmap.Width * srcBPP
-		if srcOffset >= len(bitmap.Data) {
+		if srcOffset >= len(srcData) {
 			break
 		}
 		srcRowBytes := bitmap.Width * srcBPP
 		srcEnd := srcOffset + srcRowBytes
-		if srcEnd > len(bitmap.Data) {
-			srcEnd = len(bitmap.Data)
+		if srcEnd > len(srcData) {
+			srcEnd = len(srcData)
 		}
 		dstOffset := ((region.Y+y)*a.width + region.X) * bpp
 
@@ -201,7 +228,7 @@ func (a *Atlas) blitBitmap(region Region, bitmap font.GlyphBitmap) {
 				dstEnd = len(a.pixels)
 			}
 			if dstOffset < dstEnd {
-				copy(a.pixels[dstOffset:dstEnd], bitmap.Data[srcOffset:srcEnd])
+				copy(a.pixels[dstOffset:dstEnd], srcData[srcOffset:srcEnd])
 			}
 		} else if srcBPP == 1 && bpp == 4 {
 			// R8 → RGBA: expand each byte to (255, 255, 255, alpha)
@@ -213,7 +240,7 @@ func (a *Atlas) blitBitmap(region Region, bitmap font.GlyphBitmap) {
 				a.pixels[di+0] = 255
 				a.pixels[di+1] = 255
 				a.pixels[di+2] = 255
-				a.pixels[di+3] = bitmap.Data[srcOffset+x]
+				a.pixels[di+3] = srcData[srcOffset+x]
 			}
 		} else if srcBPP == 4 && bpp == 1 {
 			// RGBA → R8: extract alpha channel
@@ -222,7 +249,7 @@ func (a *Atlas) blitBitmap(region Region, bitmap font.GlyphBitmap) {
 				if di >= len(a.pixels) {
 					break
 				}
-				a.pixels[di] = bitmap.Data[srcOffset+x*4+3]
+				a.pixels[di] = srcData[srcOffset+x*4+3]
 			}
 		}
 	}

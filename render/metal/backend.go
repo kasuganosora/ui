@@ -999,7 +999,7 @@ func (b *Backend) drawShadow(sh *render.ShadowCmd, opacity float32) {
 		uintptr(MTLPrimitiveTypeTriangle), 0, 6)
 }
 
-// drawText renders glyphs from a text command using the SDF text pipeline.
+// drawText renders glyphs from a text command using the coverage text pipeline.
 func (b *Backend) drawText(t *render.TextCmd, opacity float32) {
 	if len(t.Glyphs) == 0 {
 		return

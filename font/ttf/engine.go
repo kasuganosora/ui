@@ -374,7 +374,7 @@ func (e *Engine) RasterizeGlyph(id font.ID, glyph font.GlyphID, size float32, sd
 		return font.GlyphBitmap{}, fmt.Errorf("ttf: font %d not found", id)
 	}
 	if glyph == 0 {
-		return font.GlyphBitmap{}, nil
+		return font.GlyphBitmap{SDF: sdf}, nil
 	}
 	segs, err := fc.f.LoadGlyph(fc.buf, sfnt.GlyphIndex(glyph), e.ppem(size), nil)
 	if err != nil {
@@ -385,7 +385,7 @@ func (e *Engine) RasterizeGlyph(id font.ID, glyph font.GlyphID, size float32, sd
 	x1, y1 := b.Max.X.Ceil(), b.Max.Y.Ceil()
 	w, h := x1-x0, y1-y0
 	if w <= 0 || h <= 0 {
-		return font.GlyphBitmap{}, nil
+		return font.GlyphBitmap{SDF: sdf}, nil
 	}
 
 	r := vector.NewRasterizer(w, h)
@@ -418,6 +418,11 @@ func (e *Engine) RasterizeGlyph(id font.ID, glyph font.GlyphID, size float32, sd
 
 	data := make([]byte, w*h)
 	copy(data, mask.Pix)
+	if sdf {
+		return font.GlyphBitmap{
+			Width: w, Height: h, Data: coverageToSDF(data, w, h), SDF: true,
+		}, nil
+	}
 	return font.GlyphBitmap{Width: w, Height: h, Data: data}, nil
 }
 

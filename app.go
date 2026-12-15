@@ -56,6 +56,10 @@ type AppOptions struct {
 	Font    string      // Path to font file (e.g. "C:\\Windows\\Fonts\\msyh.ttc")
 	Backend BackendType // Rendering backend (default: auto)
 
+	// FontSDF asks font engines for signed-distance-field glyphs and lets the
+	// atlas decode them to coverage. Off by default (grayscale coverage atlas).
+	FontSDF bool
+
 	// Transparent enables per-pixel alpha transparency (shaped window).
 	// The window will be borderless with no decorations. Pixels with alpha=0
 	// are fully transparent to the desktop. Used for desktop pets, overlays, etc.
@@ -218,7 +222,9 @@ func NewApp(opts AppOptions) (*App, error) {
 	dpi := a.backend.DPIScale()
 	a.fontEngine.SetDPIScale(dpi)
 
-	a.glyphAtlas = atlas.New(atlas.Options{Width: 1024, Height: 1024, Backend: a.backend})
+	a.glyphAtlas = atlas.New(atlas.Options{
+		Width: 1024, Height: 1024, Backend: a.backend, SDF: opts.FontSDF,
+	})
 	if err := a.glyphAtlas.EnsureTexture(); err != nil {
 		return nil, fmt.Errorf("ensure glyph atlas texture: %w", err)
 	}
@@ -226,10 +232,14 @@ func NewApp(opts AppOptions) (*App, error) {
 	a.textRenderer = textrender.New(textrender.Options{
 		Manager:   mgr,
 		Atlas:     a.glyphAtlas,
+		SDF:       opts.FontSDF,
 		DPIScale:  dpi,
 		KeepAlive: a.plat.ProcessMessages,
 		Backend:   a.backend,
 	})
+	if err := a.textRenderer.FormatError(); err != nil {
+		return nil, err
+	}
 
 	// --- Widget Tree ---
 	a.tree = core.NewTree()

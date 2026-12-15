@@ -186,7 +186,7 @@ func (b *Backend) createTexturedPipeline() error {
 	return nil
 }
 
-// createTextPipeline creates the pipeline for SDF text rendering (text.frag).
+// createTextPipeline creates the pipeline for grayscale coverage text (text.frag).
 func (b *Backend) createTextPipeline() error {
 	var err error
 	b.textPipeline, b.textPipelineLayout, err = b.createTexturedPipelineWithShaders(textFragSPV)
