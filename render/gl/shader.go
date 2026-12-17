@@ -81,9 +81,13 @@ const texturedVertSrc = `#version 330 core
 layout(location = 0) in vec2 inPos;
 layout(location = 1) in vec2 inUV;
 layout(location = 2) in vec4 inColor;
+layout(location = 3) in vec2 inRectSize;
+layout(location = 4) in vec4 inRadii;
 
 out vec2 fragUV;
 out vec4 fragColor;
+out vec2 fragRectSize;
+out vec4 fragRadii;
 
 vec3 srgbToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
@@ -93,19 +97,39 @@ void main() {
     gl_Position = vec4(inPos, 0.0, 1.0);
     fragUV = inUV;
     fragColor = vec4(srgbToLinear(inColor.rgb), inColor.a);
+    fragRectSize = inRectSize;
+    fragRadii = inRadii;
 }
 `
 
 const texturedFragSrc = `#version 330 core
 in vec2 fragUV;
 in vec4 fragColor;
+in vec2 fragRectSize;
+in vec4 fragRadii;
 
 uniform sampler2D tex;
 
 out vec4 outColor;
 
+float roundedRectSDF(vec2 p, vec2 b, vec4 r) {
+    float radius = (p.x > 0.0)
+        ? ((p.y > 0.0) ? r.z : r.y)
+        : ((p.y > 0.0) ? r.w : r.x);
+    vec2 q = abs(p) - b + vec2(radius);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+}
+
 void main() {
-    outColor = texture(tex, fragUV) * fragColor;
+    vec4 result = texture(tex, fragUV) * fragColor;
+    // ImageCmd.Corners: clip the quad with the same SDF used by rect.frag.
+    if (fragRectSize.x > 0.0) {
+        vec2 p = (fragUV - 0.5) * fragRectSize;
+        float dist = roundedRectSDF(p, fragRectSize * 0.5, fragRadii);
+        float aa = fwidth(dist);
+        result.a *= 1.0 - smoothstep(0.0, aa, dist);
+    }
+    outColor = result;
 }
 `
 

@@ -172,25 +172,31 @@ fragment float4 shadowFragment(ShadowVarying in [[stage_in]]) {
 // TEXTURED PIPELINE (shared vertex shader for text and image)
 // ============================================================
 
-// Input from vertex buffer (TexturedVertex: 8 float32 = 32 bytes)
+// Input from vertex buffer (TexturedVertex: 14 float32 = 56 bytes)
 struct TexturedVertexIn {
-    float2 pos   [[attribute(0)]];
-    float2 uv    [[attribute(1)]];
-    float4 color [[attribute(2)]];
+    float2 pos      [[attribute(0)]];
+    float2 uv       [[attribute(1)]];
+    float4 color    [[attribute(2)]];
+    float2 rectSize [[attribute(3)]];
+    float4 radii    [[attribute(4)]];
 };
 
 struct TexturedVarying {
-    float4 clipPos [[position]];
+    float4 clipPos  [[position]];
     float2 uv;
     float4 color;
+    float2 rectSize;
+    float4 radii;
 };
 
 vertex TexturedVarying texturedVertex(TexturedVertexIn in [[stage_in]]) {
     TexturedVarying out;
-    out.clipPos = float4(in.pos.x, in.pos.y, 0.0, 1.0);
-    out.uv      = in.uv;
+    out.clipPos  = float4(in.pos.x, in.pos.y, 0.0, 1.0);
+    out.uv       = in.uv;
     // Color is pre-multiplied sRGB; convert to linear for sRGB framebuffer
-    out.color   = float4(srgbToLinear(in.color.rgb), in.color.a);
+    out.color    = float4(srgbToLinear(in.color.rgb), in.color.a);
+    out.rectSize = in.rectSize;
+    out.radii    = in.radii;
     return out;
 }
 
@@ -219,6 +225,59 @@ fragment float4 imageFragment(
     // Convert sampled texel from sRGB to linear (Metal doesn't auto-convert R8Unorm / RGBA8Unorm)
     float4 linearTexel = float4(srgbToLinear(texel.rgb), texel.a);
     // Apply tint: multiply colors, use tint alpha as overall opacity
-    return float4(linearTexel.rgb * in.color.rgb, linearTexel.a * in.color.a);
+    float4 result = float4(linearTexel.rgb * in.color.rgb, linearTexel.a * in.color.a);
+    // ImageCmd.Corners: clip the textured quad with the same SDF rounded rect
+    // used by CmdRect. rectSize is zero for text; a non-zero size enables the
+    // mask. Matches textured.frag.glsl on the Vulkan backend.
+    if (in.rectSize.x > 0.0) {
+        float2 halfSize = in.rectSize * 0.5;
+        float2 p = (in.uv - 0.5) * in.rectSize;
+        float dist = roundedRectSDF(p, halfSize, in.radii);
+        float aa = fwidth(dist);
+        result.a *= 1.0 - smoothstep(0.0, aa, dist);
+    }
+    return result;
+}
+
+// ============================================================
+// BACKDROP BLUR PIPELINE
+// ============================================================
+// texturedVertex is reused. rectSize.x carries the blur radius in physical
+// pixels; in.color.rgb is the darkening factor (already converted to linear).
+// The sampled backdrop is the current drawable copied just before this pass,
+// so this is a real blur of the content behind a modal, not a flat scrim.
+fragment float4 blurFragment(
+    TexturedVarying  in       [[stage_in]],
+    texture2d<float> backdrop [[texture(0)]],
+    sampler          smp      [[sampler(0)]])
+{
+    float2 texel = 1.0 / float2(backdrop.get_width(), backdrop.get_height());
+    // Keep neighbouring taps close enough for a smooth kernel. A wide step
+    // with few taps produces scanline-like ghosting instead of a blur; a real
+    // separable pass would need another scratch texture and encoder.
+    float2 r = texel * max(in.rectSize.x, 0.0) * 0.20;
+    float2 uv = in.uv;
+
+    float4 sum = backdrop.sample(smp, uv) * 0.14;
+    // Inner and outer rings on the axes plus an outer diagonal ring give a
+    // smooth 13-tap approximation of a Gaussian without a separable pass.
+    sum += (backdrop.sample(smp, uv + float2( r.x*0.5, 0)) +
+            backdrop.sample(smp, uv - float2( r.x*0.5, 0)) +
+            backdrop.sample(smp, uv + float2(0,  r.y*0.5)) +
+            backdrop.sample(smp, uv - float2(0,  r.y*0.5))) * 0.10;
+    sum += (backdrop.sample(smp, uv + float2( r.x, 0)) +
+            backdrop.sample(smp, uv - float2( r.x, 0)) +
+            backdrop.sample(smp, uv + float2(0,  r.y)) +
+            backdrop.sample(smp, uv - float2(0,  r.y))) * 0.075;
+    float2 d = r * 0.7;
+    sum += (backdrop.sample(smp, uv + d) +
+            backdrop.sample(smp, uv - d) +
+            backdrop.sample(smp, uv + float2(d.x, -d.y)) +
+            backdrop.sample(smp, uv + float2(-d.x, d.y))) * 0.04;
+
+    // Blend the scrim colour over the blurred backdrop. Both terms are linear
+    // light: the _sRGB drawable is decoded on sample, and texturedVertex
+    // converted in.color.rgb for us. The quad itself is opaque.
+    return float4(mix(sum.rgb, in.color.rgb, in.color.a), 1.0);
 }
 `

@@ -37,6 +37,7 @@ type Input struct {
 	align             InputAlign
 	allowInputOverMax bool
 	borderless        bool
+	fillColor         *uimath.Color // per-widget override of Config.BgColor
 	label             string
 	inputType         InputType
 
@@ -402,6 +403,12 @@ func (inp *Input) AllowInputOverMax() bool     { return inp.allowInputOverMax }
 func (inp *Input) SetAllowInputOverMax(v bool) { inp.allowInputOverMax = v }
 func (inp *Input) Borderless() bool            { return inp.borderless }
 func (inp *Input) SetBorderless(v bool)        { inp.borderless = v }
+func (inp *Input) FillColor() *uimath.Color    { return inp.fillColor }
+
+// SetFillColor overrides Config.BgColor for this input only. Passing the
+// parent surface colour makes the field blend into a flat composer bar while
+// other inputs (search, login) keep the themed rounded box.
+func (inp *Input) SetFillColor(c uimath.Color) { inp.fillColor = &c }
 func (inp *Input) InputLabel() string          { return inp.label }
 func (inp *Input) SetLabel(l string)           { inp.label = l }
 func (inp *Input) Type() InputType             { return inp.inputType }
@@ -756,6 +763,8 @@ func (inp *Input) Draw(buf *render.CommandBuffer) {
 		bgClr = uimath.ColorHex("#f3f3f3")
 	} else if inp.readonly {
 		bgClr = uimath.ColorHex("#f3f3f3")
+	} else if inp.fillColor != nil {
+		bgClr = *inp.fillColor
 	}
 
 	// Background + border

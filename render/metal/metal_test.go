@@ -81,8 +81,8 @@ func TestVertexSizes(t *testing.T) {
 	if s := int(unsafe.Sizeof(ShadowVertex{})); s != 60 {
 		t.Errorf("ShadowVertex size = %d bytes, want 60", s)
 	}
-	if s := int(unsafe.Sizeof(TexturedVertex{})); s != 32 {
-		t.Errorf("TexturedVertex size = %d bytes, want 32", s)
+	if s := int(unsafe.Sizeof(TexturedVertex{})); s != 56 {
+		t.Errorf("TexturedVertex size = %d bytes, want 56", s)
 	}
 }
 

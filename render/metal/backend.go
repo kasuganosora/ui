@@ -38,11 +38,16 @@ type ShadowVertex struct {
 	Blur                                   float32
 }
 
-// TexturedVertex: 8 float32 = 32 bytes
+// TexturedVertex: 14 float32 = 56 bytes.
+// The last six floats carry SDF rounded-corner data for CmdImage; they match
+// the Vulkan textured.vert.glsl layout so all GPU backends honour
+// ImageCmd.Corners the same way. Text leaves them zero (no SDF masking).
 type TexturedVertex struct {
-	PosX, PosY                     float32
-	U, V                           float32
-	ColorR, ColorG, ColorB, ColorA float32
+	PosX, PosY                             float32
+	U, V                                   float32
+	ColorR, ColorG, ColorB, ColorA         float32
+	RectW, RectH                           float32
+	RadiusTL, RadiusTR, RadiusBR, RadiusBL float32
 }
 
 // metalTexture holds GPU-side texture resources.
@@ -68,6 +73,12 @@ type Backend struct {
 	shadowPipeline uintptr
 	textPipeline   uintptr
 	imagePipeline  uintptr
+	blurPipeline   uintptr
+
+	// Scratch texture that holds a copy of the drawable for backdrop blur.
+	blurSource  uintptr
+	blurSourceW int
+	blurSourceH int
 
 	// Samplers
 	linearSampler  uintptr // id<MTLSamplerState>
@@ -375,6 +386,17 @@ func (b *Backend) createPipelines() error {
 		return fmt.Errorf("metal: image pipeline: %w", err)
 	}
 
+	// Build backdrop blur pipeline (texturedVertex + blurFragment)
+	blurFS, err := getFunc("blurFragment")
+	if err != nil {
+		return err
+	}
+	defer msgSend(blurFS, selReleaseMetal)
+	b.blurPipeline, err = b.buildPipeline(texturedVS, blurFS, b.texturedVertexDescriptor())
+	if err != nil {
+		return fmt.Errorf("metal: blur pipeline: %w", err)
+	}
+
 	return nil
 }
 
@@ -529,12 +551,14 @@ func (b *Backend) shadowVertexDescriptor() uintptr {
 	return vd
 }
 
-// texturedVertexDescriptor builds a MTLVertexDescriptor for TexturedVertex (32 bytes).
+// texturedVertexDescriptor builds a MTLVertexDescriptor for TexturedVertex (56 bytes).
 // Layout:
 //
-//	0: pos   float2  @ offset 0
-//	1: uv    float2  @ offset 8
-//	2: color float4  @ offset 16
+//	0: pos      float2  @ offset 0
+//	1: uv       float2  @ offset 8
+//	2: color    float4  @ offset 16
+//	3: rectSize float2  @ offset 32
+//	4: radii    float4  @ offset 40
 func (b *Backend) texturedVertexDescriptor() uintptr {
 	vdClass := objcClass("MTLVertexDescriptor")
 	var vd uintptr
@@ -556,10 +580,12 @@ func (b *Backend) texturedVertexDescriptor() uintptr {
 	setAttr(0, mtlVertexFormatFloat2, 0)  // pos
 	setAttr(1, mtlVertexFormatFloat2, 8)  // uv
 	setAttr(2, mtlVertexFormatFloat4, 16) // color
+	setAttr(3, mtlVertexFormatFloat2, 32) // rectSize
+	setAttr(4, mtlVertexFormatFloat4, 40) // radii
 
 	layouts := msgSend(vd, selLayouts)
 	l0 := msgSend(layouts, selObjectAtIndexedSubscript, 0)
-	msgSend(l0, selSetStride, uintptr(32)) // sizeof(TexturedVertex)
+	msgSend(l0, selSetStride, uintptr(56)) // sizeof(TexturedVertex)
 	msgSend(l0, selSetStepFunction, uintptr(mtlVertexStepFunctionPerVertex))
 	msgSend(l0, selSetStepRate, uintptr(1))
 
@@ -639,10 +665,6 @@ func (b *Backend) BeginFrame() {
 		rpd = msgSend(msgSend(rpdClass, selAllocMetal), selInitMetal)
 	}
 	if rpd == 0 {
-		// fallback to class method
-		rpd = msgSend(b.metalLayer, selCurrentRenderPassDescriptor)
-	}
-	if rpd == 0 {
 		return
 	}
 	defer msgSend(rpd, selReleaseMetal)
@@ -685,10 +707,12 @@ func (b *Backend) Submit(buf *render.CommandBuffer) {
 
 // processCommands renders a slice of render.Command objects.
 func (b *Backend) processCommands(commands []render.Command) {
+	var activeClip *render.ClipCmd
 	for _, c := range commands {
 		switch c.Type {
 		case render.CmdClip:
 			if c.Clip != nil {
+				activeClip = c.Clip
 				b.setScissor(c.Clip)
 			}
 		case render.CmdRect:
@@ -706,6 +730,19 @@ func (b *Backend) processCommands(commands []render.Command) {
 		case render.CmdImage:
 			if c.Image != nil {
 				b.drawImage(c.Image, c.Opacity)
+			}
+		case render.CmdTriangles:
+			if c.Triangles != nil {
+				b.drawTriangles(c.Triangles, c.Opacity)
+			}
+		case render.CmdBlur:
+			if c.Blur != nil {
+				b.drawBlur(c.Blur, c.Opacity)
+				// The blur pass reopened the encoder, so its scissor state
+				// was reset. Restore the clip the following draws expect.
+				if activeClip != nil {
+					b.setScissor(activeClip)
+				}
 			}
 		case render.CmdShader:
 			_ = render.ShaderFallback()
@@ -915,6 +952,39 @@ func (b *Backend) drawRect(r *render.RectCmd, opacity float32) {
 		uintptr(MTLPrimitiveTypeTriangle), 0, 6)
 }
 
+// drawTriangles renders a real triangle list through the solid rect pipeline.
+// The rect SDF is given a screen-sized box with zero radii, so it never clips
+// the geometry; UV stays in screen space to keep fwidth(dist) well defined.
+func (b *Backend) drawTriangles(tc *render.TrianglesCmd, opacity float32) {
+	if len(tc.Vertices) < 3 {
+		return
+	}
+	logW := float32(b.width) / b.dpiScale
+	logH := float32(b.height) / b.dpiScale
+	physW, physH := float32(b.width), float32(b.height)
+	vertices := make([]RectVertex, len(tc.Vertices))
+	for i, v := range tc.Vertices {
+		vertices[i] = RectVertex{
+			PosX:   (v.X/logW)*2 - 1,
+			PosY:   1 - (v.Y/logH)*2,
+			U:      v.X / logW,
+			V:      v.Y / logH,
+			ColorR: v.R,
+			ColorG: v.G,
+			ColorB: v.B,
+			ColorA: v.A * opacity,
+			RectW:  physW,
+			RectH:  physH,
+		}
+	}
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), len(vertices)*int(unsafe.Sizeof(RectVertex{})))
+	offset := b.writeVertices(data)
+	msgSend(b.encoder, selSetRenderPipelineState, b.rectPipeline)
+	msgSend(b.encoder, selSetVertexBuffer, b.vertexBuf, uintptr(offset), 0)
+	msgSend(b.encoder, selDrawPrimitives,
+		uintptr(MTLPrimitiveTypeTriangle), 0, uintptr(len(vertices)))
+}
+
 // drawShadow writes 6 ShadowVertex quads and issues a draw call.
 func (b *Backend) drawShadow(sh *render.ShadowCmd, opacity float32) {
 	spread := sh.SpreadRadius
@@ -1025,13 +1095,18 @@ func (b *Backend) drawText(t *render.TextCmd, opacity float32) {
 		x1 := ((glyph.X+glyph.Width)/logW)*2 - 1
 		y1 := 1 - ((glyph.Y+glyph.Height)/logH)*2
 
+		tv := func(x, y, u, v float32) TexturedVertex {
+			// SDF fields stay zero: text must not be clipped.
+			return TexturedVertex{PosX: x, PosY: y, U: u, V: v,
+				ColorR: r, ColorG: g, ColorB: bl, ColorA: a}
+		}
 		vertices = append(vertices,
-			TexturedVertex{x0, y0, glyph.U0, glyph.V0, r, g, bl, a},
-			TexturedVertex{x1, y0, glyph.U1, glyph.V0, r, g, bl, a},
-			TexturedVertex{x1, y1, glyph.U1, glyph.V1, r, g, bl, a},
-			TexturedVertex{x0, y0, glyph.U0, glyph.V0, r, g, bl, a},
-			TexturedVertex{x1, y1, glyph.U1, glyph.V1, r, g, bl, a},
-			TexturedVertex{x0, y1, glyph.U0, glyph.V1, r, g, bl, a},
+			tv(x0, y0, glyph.U0, glyph.V0),
+			tv(x1, y0, glyph.U1, glyph.V0),
+			tv(x1, y1, glyph.U1, glyph.V1),
+			tv(x0, y0, glyph.U0, glyph.V0),
+			tv(x1, y1, glyph.U1, glyph.V1),
+			tv(x0, y1, glyph.U0, glyph.V1),
 		)
 	}
 
@@ -1082,13 +1157,25 @@ func (b *Backend) drawImage(img *render.ImageCmd, opacity float32) {
 
 	r, g, bl, a := img.Tint.R, img.Tint.G, img.Tint.B, img.Tint.A*opacity
 
+	// SDF rounded-corner data lives in physical pixels, like the rect pipeline.
+	s := b.dpiScale
+	rw := img.DstRect.Width * s
+	rh := img.DstRect.Height * s
+	rtl := img.Corners.TopLeft * s
+	rtr := img.Corners.TopRight * s
+	rbr := img.Corners.BottomRight * s
+	rbl := img.Corners.BottomLeft * s
+
+	tv := func(x, y, u, v float32) TexturedVertex {
+		return TexturedVertex{x, y, u, v, r, g, bl, a, rw, rh, rtl, rtr, rbr, rbl}
+	}
 	vertices := [6]TexturedVertex{
-		{x0, y0, u0, v0, r, g, bl, a},
-		{x1, y0, u1, v0, r, g, bl, a},
-		{x1, y1, u1, v1, r, g, bl, a},
-		{x0, y0, u0, v0, r, g, bl, a},
-		{x1, y1, u1, v1, r, g, bl, a},
-		{x0, y1, u0, v1, r, g, bl, a},
+		tv(x0, y0, u0, v0),
+		tv(x1, y0, u1, v0),
+		tv(x1, y1, u1, v1),
+		tv(x0, y0, u0, v0),
+		tv(x1, y1, u1, v1),
+		tv(x0, y1, u0, v1),
 	}
 
 	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), 6*int(unsafe.Sizeof(TexturedVertex{})))
@@ -1105,6 +1192,142 @@ func (b *Backend) drawImage(img *render.ImageCmd, opacity float32) {
 	msgSend(b.encoder, selSetFragmentSamplerState, smp, 0)
 	msgSend(b.encoder, selDrawPrimitives,
 		uintptr(MTLPrimitiveTypeTriangle), 0, 6)
+}
+
+// newRenderEncoder opens another encoder on the same drawable. Load keeps the
+// pixels drawn so far, which is what a backdrop blur needs after its copy pass.
+func (b *Backend) newRenderEncoder(loadAction uintptr) uintptr {
+	if b.cmdBuffer == 0 || b.drawableTex == 0 {
+		return 0
+	}
+	// CAMetalLayer has no currentRenderPassDescriptor (that is MTKView API),
+	// so build the descriptor explicitly just like BeginFrame does.
+	cls := objcClass("MTLRenderPassDescriptor")
+	if cls == 0 {
+		return 0
+	}
+	rpd := msgSend(msgSend(cls, selAllocMetal), selInitMetal)
+	if rpd == 0 {
+		return 0
+	}
+	owned := true
+	att0 := msgSend(msgSend(rpd, selColorAttachments), selObjectAtIndexedSubscript, 0)
+	msgSend(att0, selSetTexture, b.drawableTex)
+	msgSend(att0, selSetLoadAction, loadAction)
+	msgSend(att0, selSetStoreAction, uintptr(MTLStoreActionStore))
+	enc := msgSend(b.cmdBuffer, selRenderCommandEncoderWithDescriptor, rpd)
+	if owned {
+		msgSend(rpd, selReleaseMetal)
+	}
+	return enc
+}
+
+// ensureBlurSource keeps a scratch texture the same size and format as the
+// drawable, so MTLBlitCommandEncoder can copy the current frame into it.
+func (b *Backend) ensureBlurSource() bool {
+	if b.drawableTex == 0 || b.device == 0 {
+		return false
+	}
+	w := int(msgSend(b.drawableTex, selTextureWidth))
+	h := int(msgSend(b.drawableTex, selTextureHeight))
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	if b.blurSource != 0 && b.blurSourceW == w && b.blurSourceH == h {
+		return true
+	}
+	if b.blurSource != 0 {
+		msgSend(b.blurSource, selReleaseMetal)
+		b.blurSource = 0
+	}
+	cls := objcClass("MTLTextureDescriptor")
+	if cls == 0 {
+		return false
+	}
+	desc := msgSend(cls, selTexture2DDescriptorWithPixelFormat,
+		uintptr(MTLPixelFormatBGRA8Unorm_sRGB), uintptr(w), uintptr(h), 0)
+	if desc == 0 {
+		return false
+	}
+	msgSend(desc, selSetUsage, uintptr(MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget))
+	msgSend(desc, selSetStorageMode, 0) // shared
+	tex := msgSend(b.device, selNewTextureWithDescriptor, desc)
+	if tex == 0 {
+		return false
+	}
+	b.blurSource, b.blurSourceW, b.blurSourceH = tex, w, h
+	return true
+}
+
+// drawScrim is the legible fallback when the backdrop copy is unavailable.
+func (b *Backend) drawScrim(bl *render.BlurCmd, opacity float32) {
+	b.drawRect(&render.RectCmd{Bounds: bl.Bounds, FillColor: bl.Tint}, opacity)
+	_ = render.BlurFallback()
+}
+
+// drawBlur copies the current drawable, blurs it with the blur pipeline and
+// blends the scrim over the given bounds. Everything drawn before this command
+// is the backdrop; everything after it is the modal UI.
+func (b *Backend) drawBlur(bl *render.BlurCmd, opacity float32) {
+	if b.encoder == 0 {
+		return
+	}
+	if !b.ensureBlurSource() {
+		b.drawScrim(bl, opacity)
+		return
+	}
+	// Closing the encoder makes the draws so far visible to the blit pass.
+	msgSend(b.encoder, selEndEncoding)
+	b.encoder = 0
+	blit := msgSend(b.cmdBuffer, selBlitCommandEncoder)
+	if blit != 0 {
+		msgSend(blit, selCopyFromTextureToTexture, b.drawableTex, b.blurSource)
+		msgSend(blit, selEndEncoding)
+	}
+	b.encoder = b.newRenderEncoder(uintptr(MTLLoadActionLoad))
+	if b.encoder == 0 {
+		return
+	}
+	// A fresh encoder starts unclipped; blurring must cover the full backdrop
+	// regardless of the clip that was active before this pass.
+	b.setScissor(&render.ClipCmd{Bounds: uimath.NewRect(0, 0,
+		float32(b.width)/b.dpiScale, float32(b.height)/b.dpiScale)})
+	if blit == 0 {
+		b.drawScrim(bl, opacity)
+		return
+	}
+
+	logW := float32(b.width) / b.dpiScale
+	logH := float32(b.height) / b.dpiScale
+	r := bl.Bounds
+	x0, y0 := (r.X/logW)*2-1, 1-(r.Y/logH)*2
+	x1, y1 := ((r.X+r.Width)/logW)*2-1, 1-((r.Y+r.Height)/logH)*2
+	u0, v0 := r.X/logW, r.Y/logH
+	u1, v1 := (r.X+r.Width)/logW, (r.Y+r.Height)/logH
+	s := b.dpiScale
+	tv := func(px, py, u, v float32) TexturedVertex {
+		return TexturedVertex{
+			PosX: px, PosY: py, U: u, V: v,
+			ColorR: bl.Tint.R, ColorG: bl.Tint.G, ColorB: bl.Tint.B,
+			ColorA: bl.Tint.A * opacity,
+			RectW:  bl.Radius * s, // blur radius in physical pixels
+		}
+	}
+	vertices := [6]TexturedVertex{
+		tv(x0, y0, u0, v0),
+		tv(x1, y0, u1, v0),
+		tv(x1, y1, u1, v1),
+		tv(x0, y0, u0, v0),
+		tv(x1, y1, u1, v1),
+		tv(x0, y1, u0, v1),
+	}
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), 6*int(unsafe.Sizeof(TexturedVertex{})))
+	offset := b.writeVertices(data)
+	msgSend(b.encoder, selSetRenderPipelineState, b.blurPipeline)
+	msgSend(b.encoder, selSetVertexBuffer, b.vertexBuf, uintptr(offset), 0)
+	msgSend(b.encoder, selSetFragmentTexture, b.blurSource, 0)
+	msgSend(b.encoder, selSetFragmentSamplerState, b.linearSampler, 0)
+	msgSend(b.encoder, selDrawPrimitives, uintptr(MTLPrimitiveTypeTriangle), 0, 6)
 }
 
 // setScissor sets a scissor rect on the encoder.
@@ -1343,7 +1566,11 @@ func (b *Backend) Destroy() {
 	}
 
 	// Release pipelines
-	for _, pipe := range []uintptr{b.rectPipeline, b.shadowPipeline, b.textPipeline, b.imagePipeline} {
+	if b.blurSource != 0 {
+		msgSend(b.blurSource, selReleaseMetal)
+		b.blurSource = 0
+	}
+	for _, pipe := range []uintptr{b.rectPipeline, b.shadowPipeline, b.textPipeline, b.imagePipeline, b.blurPipeline} {
 		if pipe != 0 {
 			msgSend(pipe, selReleaseMetal)
 		}

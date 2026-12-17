@@ -691,69 +691,179 @@ func parseFloat32(s string) float32 {
 	return float32(v)
 }
 
-// DrawPath renders a path as filled/stroked rectangles (line segments).
-// This is a software rasterizer fallback that emits thin rect commands.
+// FlattenSubpaths converts every subpath to line segments, preserving the
+// contour boundaries that Fill needs. Unlike Flatten, a MoveTo starts a new
+// contour instead of appending to one flat point list.
+func (p *Path) FlattenSubpaths(tolerance float32) [][]uimath.Vec2 {
+	var contours [][]uimath.Vec2
+	var current []uimath.Vec2
+	var cx, cy float32
+	var sx, sy float32
+	finish := func() {
+		if len(current) > 1 {
+			contours = append(contours, current)
+		}
+		current = nil
+	}
+	for _, cmd := range p.Commands {
+		switch cmd.Type {
+		case PathMoveTo:
+			finish()
+			cx, cy = cmd.X1, cmd.Y1
+			sx, sy = cx, cy
+			current = append(current, uimath.NewVec2(cx, cy))
+		case PathLineTo:
+			cx, cy = cmd.X1, cmd.Y1
+			current = append(current, uimath.NewVec2(cx, cy))
+		case PathQuadTo:
+			pts := flattenQuad(cx, cy, cmd.X1, cmd.Y1, cmd.X2, cmd.Y2, tolerance)
+			current = append(current, pts...)
+			cx, cy = cmd.X2, cmd.Y2
+		case PathCubicTo:
+			pts := flattenCubic(cx, cy, cmd.X1, cmd.Y1, cmd.X2, cmd.Y2, cmd.X3, cmd.Y3, tolerance)
+			current = append(current, pts...)
+			cx, cy = cmd.X3, cmd.Y3
+		case PathArcTo:
+			pts := flattenArc(cx, cy, cmd, tolerance)
+			current = append(current, pts...)
+			cx, cy = cmd.X3, cmd.Y3
+		case PathClose:
+			if cx != sx || cy != sy {
+				current = append(current, uimath.NewVec2(sx, sy))
+			}
+			cx, cy = sx, sy
+			finish() // closed contour, do not join with the next subpath
+		}
+	}
+	finish()
+	return contours
+}
+
+// DrawPath rasterizes a vector path as real triangles. Filling uses ear
+// clipping (so concave contours, tails and icons work), stroking emits one
+// rotated quad per segment. Backends draw these through their existing solid
+// rect pipeline, so no new shader stage is needed.
 func (cb *CommandBuffer) DrawPath(path *Path, strokeColor uimath.Color, strokeWidth float32, fillColor uimath.Color, zOrder int32, opacity float32) {
-	points := path.Flatten(1.0)
-	if len(points) < 2 && fillColor.IsTransparent() {
+	if path == nil || len(path.Commands) == 0 {
 		return
 	}
-
-	// Fill: approximate with bounding rect (real fill requires scanline raster)
-	if !fillColor.IsTransparent() && len(points) > 2 {
-		bounds := path.Bounds()
-		cb.DrawRect(RectCmd{
-			Bounds:    bounds,
-			FillColor: fillColor,
-		}, zOrder, opacity)
-	}
-
-	// Stroke: emit thin rectangles for each segment
-	if !strokeColor.IsTransparent() && strokeWidth > 0 {
-		for i := 0; i < len(points)-1; i++ {
-			a, b := points[i], points[i+1]
-			drawLineSegment(cb, a.X, a.Y, b.X, b.Y, strokeWidth, strokeColor, zOrder+1, opacity)
+	contours := path.FlattenSubpaths(0.5)
+	if !fillColor.IsTransparent() {
+		var vertices []TriangleVertex
+		for _, contour := range contours {
+			for _, tri := range triangulatePolygon(contour) {
+				for _, pt := range tri {
+					vertices = append(vertices, TriangleVertex{
+						X: pt.X, Y: pt.Y,
+						R: fillColor.R, G: fillColor.G, B: fillColor.B, A: fillColor.A,
+					})
+				}
+			}
 		}
+		cb.DrawTriangles(vertices, zOrder, opacity)
+	}
+	if !strokeColor.IsTransparent() && strokeWidth > 0 {
+		var vertices []TriangleVertex
+		for _, contour := range contours {
+			for i := 0; i < len(contour)-1; i++ {
+				vertices = append(vertices, strokeSegment(contour[i], contour[i+1], strokeWidth, strokeColor)...)
+			}
+		}
+		// Stroke stays on the same z-order as fill: emission order already
+		// puts it after the fill, and raising it would make path strokes
+		// paint over later overlays, dialogs and backdrop blurs.
+		cb.DrawTriangles(vertices, zOrder, opacity)
 	}
 }
 
-func drawLineSegment(cb *CommandBuffer, x1, y1, x2, y2, width float32, color uimath.Color, z int32, opacity float32) {
-	dx := x2 - x1
-	dy := y2 - y1
+func strokeSegment(a, b uimath.Vec2, width float32, color uimath.Color) []TriangleVertex {
+	dx, dy := b.X-a.X, b.Y-a.Y
 	length := float32(math.Sqrt(float64(dx*dx + dy*dy)))
 	if length < 0.001 {
-		return
+		return nil
 	}
-	// For axis-aligned or near-axis lines, use a simple rect
-	// For angled lines, approximate with a thin rect at the midpoint
-	if absF(dy) < 0.5 {
-		// Horizontal-ish
-		minX := x1
-		if x2 < minX {
-			minX = x2
-		}
-		cb.DrawRect(RectCmd{
-			Bounds:    uimath.NewRect(minX, y1-width/2, absF(dx), width),
-			FillColor: color,
-		}, z, opacity)
-	} else if absF(dx) < 0.5 {
-		// Vertical-ish
-		minY := y1
-		if y2 < minY {
-			minY = y2
-		}
-		cb.DrawRect(RectCmd{
-			Bounds:    uimath.NewRect(x1-width/2, minY, width, absF(dy)),
-			FillColor: color,
-		}, z, opacity)
-	} else {
-		// Diagonal: emit a small rect at the midpoint
-		// This is an approximation; real line drawing needs a proper rasterizer
-		midX := (x1 + x2) / 2
-		midY := (y1 + y2) / 2
-		cb.DrawRect(RectCmd{
-			Bounds:    uimath.NewRect(midX-length/2, midY-width/2, length, width),
-			FillColor: color,
-		}, z, opacity)
+	nx, ny := -dy/length*width/2, dx/length*width/2
+	quad := [4]uimath.Vec2{
+		{X: a.X + nx, Y: a.Y + ny},
+		{X: b.X + nx, Y: b.Y + ny},
+		{X: b.X - nx, Y: b.Y - ny},
+		{X: a.X - nx, Y: a.Y - ny},
 	}
+	out := make([]TriangleVertex, 0, 6)
+	for _, i := range [6]int{0, 1, 2, 0, 2, 3} {
+		out = append(out, TriangleVertex{
+			X: quad[i].X, Y: quad[i].Y,
+			R: color.R, G: color.G, B: color.B, A: color.A,
+		})
+	}
+	return out
+}
+
+func cross2(ax, ay, bx, by float32) float32 { return ax*by - ay*bx }
+
+// triangulatePolygon ear-clips a (possibly concave) contour into triangles.
+func triangulatePolygon(points []uimath.Vec2) [][3]uimath.Vec2 {
+	pts := append([]uimath.Vec2(nil), points...)
+	if len(pts) > 1 && pts[0] == pts[len(pts)-1] {
+		pts = pts[:len(pts)-1]
+	}
+	if len(pts) < 3 {
+		return nil
+	}
+	// Normalize winding to CCW.
+	area := float32(0)
+	for i := range pts {
+		j := (i + 1) % len(pts)
+		area += cross2(pts[i].X, pts[i].Y, pts[j].X, pts[j].Y)
+	}
+	if area < 0 {
+		for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
+			pts[i], pts[j] = pts[j], pts[i]
+		}
+	}
+	idx := make([]int, len(pts))
+	for i := range idx {
+		idx[i] = i
+	}
+	var out [][3]uimath.Vec2
+	guard := len(idx)*len(idx) + 8
+	for len(idx) > 3 && guard > 0 {
+		guard--
+		clipped := false
+		for i := 0; i < len(idx); i++ {
+			n := len(idx)
+			a, b, c := pts[idx[(i+n-1)%n]], pts[idx[i]], pts[idx[(i+1)%n]]
+			if cross2(b.X-a.X, b.Y-a.Y, c.X-b.X, c.Y-b.Y) <= 1e-6 {
+				continue // reflex or collinear
+			}
+			contains := false
+			for _, k := range idx {
+				if k == idx[(i+n-1)%n] || k == idx[i] || k == idx[(i+1)%n] {
+					continue
+				}
+				q := pts[k]
+				d1 := cross2(b.X-a.X, b.Y-a.Y, q.X-a.X, q.Y-a.Y)
+				d2 := cross2(c.X-b.X, c.Y-b.Y, q.X-b.X, q.Y-b.Y)
+				d3 := cross2(a.X-c.X, a.Y-c.Y, q.X-c.X, q.Y-c.Y)
+				if d1 >= 0 && d2 >= 0 && d3 >= 0 {
+					contains = true
+					break
+				}
+			}
+			if contains {
+				continue
+			}
+			out = append(out, [3]uimath.Vec2{a, b, c})
+			idx = append(idx[:i], idx[i+1:]...)
+			clipped = true
+			break
+		}
+		if !clipped {
+			break
+		}
+	}
+	if len(idx) == 3 {
+		out = append(out, [3]uimath.Vec2{pts[idx[0]], pts[idx[1]], pts[idx[2]]})
+	}
+	return out
 }

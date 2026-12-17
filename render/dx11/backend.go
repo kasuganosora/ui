@@ -1067,6 +1067,18 @@ func (b *Backend) renderCommands(commands []render.Command) {
 			if c.Shadow != nil {
 				b.renderShadow(c)
 			}
+		case render.CmdTriangles:
+			if c.Triangles != nil {
+				b.renderTriangles(c)
+			}
+		case render.CmdBlur:
+			if c.Blur != nil {
+				_ = render.BlurFallback()
+				b.renderRect(render.Command{
+					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint},
+					Opacity: c.Opacity,
+				})
+			}
 		case render.CmdShader:
 			_ = render.ShaderFallback()
 		}
@@ -1157,6 +1169,34 @@ func (b *Backend) renderRect(c render.Command) {
 	stride := uint32(unsafe.Sizeof(RectVertex{}))
 	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), 6*int(stride))
 	b.uploadAndDraw(data, stride, 6, b.rectVS, b.rectPS, b.rectInputLayout, 0)
+}
+
+// renderTriangles draws a real triangle list through the rect SDF pipeline.
+// The SDF box spans the screen with zero radii, so no geometry is clipped.
+func (b *Backend) renderTriangles(c render.Command) {
+	tc := c.Triangles
+	if tc == nil || len(tc.Vertices) < 3 {
+		return
+	}
+	logW := float32(b.width) / b.dpiScale
+	logH := float32(b.height) / b.dpiScale
+	physW, physH := float32(b.width), float32(b.height)
+	n := len(tc.Vertices) - len(tc.Vertices)%3
+	vertices := make([]RectVertex, n)
+	for i := 0; i < n; i++ {
+		v := tc.Vertices[i]
+		vertices[i] = RectVertex{
+			PosX:   (v.X/logW)*2 - 1,
+			PosY:   1 - (v.Y/logH)*2,
+			U:      v.X / logW,
+			V:      v.Y / logH,
+			ColorR: v.R, ColorG: v.G, ColorB: v.B, ColorA: v.A * c.Opacity,
+			RectW: physW, RectH: physH,
+		}
+	}
+	stride := uint32(unsafe.Sizeof(RectVertex{}))
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), n*int(stride))
+	b.uploadAndDraw(data, stride, uint32(n), b.rectVS, b.rectPS, b.rectInputLayout, 0)
 }
 
 func (b *Backend) renderShadow(c render.Command) {

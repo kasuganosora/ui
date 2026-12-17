@@ -207,6 +207,12 @@ func (b *Backend) createTexturedVAO() (uint32, uint32) {
 	// location 2: inColor (vec4)
 	glCall(l.glEnableVertexAttribArray, 2)
 	glCall(l.glVertexAttribPointer, 2, 4, GL_FLOAT, GL_FALSE, stride, 4*4)
+	// location 3: inRectSize (vec2)
+	glCall(l.glEnableVertexAttribArray, 3)
+	glCall(l.glVertexAttribPointer, 3, 2, GL_FLOAT, GL_FALSE, stride, 8*4)
+	// location 4: inRadii (vec4)
+	glCall(l.glEnableVertexAttribArray, 4)
+	glCall(l.glVertexAttribPointer, 4, 4, GL_FLOAT, GL_FALSE, stride, 10*4)
 
 	glCall(l.glBindVertexArray, 0)
 	return vao, vbo
@@ -270,6 +276,18 @@ func (b *Backend) Submit(buf *render.CommandBuffer) {
 				b.renderText(c)
 			case render.CmdImage:
 				b.renderImage(c)
+			case render.CmdTriangles:
+				b.renderTriangles(c)
+			case render.CmdBlur:
+				if c.Blur != nil {
+					// GL has no framebuffer-copy pass yet; keep the scrim so
+					// the modal stays legible and report the missing blur.
+					_ = render.BlurFallback()
+					b.renderRect(render.Command{
+						Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint},
+						Opacity: c.Opacity,
+					})
+				}
 			case render.CmdShader:
 				_ = render.ShaderFallback()
 			}
@@ -383,6 +401,39 @@ func (b *Backend) renderRect(c render.Command) {
 	glCall(l.glDrawArrays, GL_TRIANGLES, 0, 6)
 }
 
+// renderTriangles draws a real triangle list through the rect program. The
+// rect SDF is a screen-sized box with zero radii, so no geometry is clipped.
+func (b *Backend) renderTriangles(c render.Command) {
+	l := b.loader
+	tc := c.Triangles
+	if tc == nil || len(tc.Vertices) < 3 {
+		return
+	}
+	logW := float32(b.width) / b.dpiScale
+	logH := float32(b.height) / b.dpiScale
+	physW, physH := float32(b.width), float32(b.height)
+
+	vertices := make([]RectVertex, len(tc.Vertices))
+	for i, v := range tc.Vertices {
+		vertices[i] = RectVertex{
+			PosX:   (v.X/logW)*2 - 1,
+			PosY:   1 - (v.Y/logH)*2,
+			U:      v.X / logW,
+			V:      v.Y / logH,
+			ColorR: v.R, ColorG: v.G, ColorB: v.B, ColorA: v.A * c.Opacity,
+			RectW: physW, RectH: physH,
+		}
+	}
+
+	glCall(l.glUseProgram, uintptr(b.rectProgram))
+	glCall(l.glBindVertexArray, uintptr(b.rectVAO))
+	glCall(l.glBindBuffer, GL_ARRAY_BUFFER, uintptr(b.rectVBO))
+	size := unsafe.Sizeof(RectVertex{}) * uintptr(len(vertices))
+	glCall(l.glBufferData, GL_ARRAY_BUFFER, size,
+		uintptr(unsafe.Pointer(&vertices[0])), GL_STREAM_DRAW)
+	glCall(l.glDrawArrays, GL_TRIANGLES, 0, uintptr(len(vertices)))
+}
+
 func (b *Backend) renderText(c render.Command) {
 	l := b.loader
 	tc := c.Text
@@ -467,13 +518,23 @@ func (b *Backend) renderImage(c render.Command) {
 	}
 	tint.A *= c.Opacity
 
+	// SDF rounded-corner data in physical pixels, matching the Vulkan backend.
+	s := b.dpiScale
+	rw, rh := dw*s, dh*s
+	rtl, rtr := ic.Corners.TopLeft*s, ic.Corners.TopRight*s
+	rbr, rbl := ic.Corners.BottomRight*s, ic.Corners.BottomLeft*s
+
+	tv := func(px, py, u, v float32) TexturedVertex {
+		return TexturedVertex{px, py, u, v, tint.R, tint.G, tint.B, tint.A,
+			rw, rh, rtl, rtr, rbr, rbl}
+	}
 	vertices := [6]TexturedVertex{
-		{x0, y0, u0, v0, tint.R, tint.G, tint.B, tint.A},
-		{x1, y0, u1, v0, tint.R, tint.G, tint.B, tint.A},
-		{x1, y1, u1, v1, tint.R, tint.G, tint.B, tint.A},
-		{x0, y0, u0, v0, tint.R, tint.G, tint.B, tint.A},
-		{x1, y1, u1, v1, tint.R, tint.G, tint.B, tint.A},
-		{x0, y1, u0, v1, tint.R, tint.G, tint.B, tint.A},
+		tv(x0, y0, u0, v0),
+		tv(x1, y0, u1, v0),
+		tv(x1, y1, u1, v1),
+		tv(x0, y0, u0, v0),
+		tv(x1, y1, u1, v1),
+		tv(x0, y1, u0, v1),
 	}
 
 	glCall(l.glUseProgram, uintptr(b.texturedProgram))

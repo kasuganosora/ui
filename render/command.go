@@ -11,13 +11,15 @@ import (
 type CommandType uint8
 
 const (
-	CmdRect   CommandType = iota + 1 // Filled/stroked rectangle
-	CmdText                          // Text run
-	CmdImage                         // Textured rectangle
-	CmdClip                          // Set scissor rect
-	CmdShadow                        // Box shadow (SDF-blurred rounded rect)
-	CmdPath                          // Custom path (future)
-	CmdShader                        // Per-pixel program. Software evaluates it; GPU backends skip it.
+	CmdRect      CommandType = iota + 1 // Filled/stroked rectangle
+	CmdText                             // Text run
+	CmdImage                            // Textured rectangle
+	CmdClip                             // Set scissor rect
+	CmdShadow                           // Box shadow (SDF-blurred rounded rect)
+	CmdPath                             // Custom path (see render.Path and DrawPath)
+	CmdShader                           // Per-pixel program. Software evaluates it; GPU backends skip it.
+	CmdTriangles                        // Solid-colour triangle list (logical coordinates)
+	CmdBlur                             // Blur the already-painted backdrop inside Bounds
 )
 
 // Command is a single render command. Value object.
@@ -38,6 +40,34 @@ type Command struct {
 	Shadow *ShadowCmd
 	// Used by CmdShader
 	Shader *ShaderCmd
+	// Used by CmdTriangles
+	Triangles *TrianglesCmd
+	// Used by CmdBlur
+	Blur *BlurCmd
+}
+
+// BlurCmd blurs everything already painted behind Bounds and darkens it with
+// Tint (usually a translucent black scrim). Radius is in logical pixels.
+// This is a real backdrop blur: the current framebuffer is sampled, not a
+// flat colour over the content.
+type BlurCmd struct {
+	Bounds uimath.Rect
+	Radius float32
+	Tint   uimath.Color
+}
+
+// TriangleVertex is a solid-colour vertex in logical (layout) coordinates.
+// Backends transform it to their own vertex layout; no UV or texture is used.
+type TriangleVertex struct {
+	X, Y       float32
+	R, G, B, A float32
+}
+
+// TrianglesCmd is a triangle list: every three vertices form one triangle.
+// It carries real geometry (bubble tails, stroked polylines, vector icons)
+// instead of the axis-aligned rectangles that CmdRect can express.
+type TrianglesCmd struct {
+	Vertices []TriangleVertex
 }
 
 // RectCmd describes a rectangle draw.
@@ -120,19 +150,23 @@ type CommandBuffer struct {
 	clipStack []uimath.Rect
 
 	// Arena pools: grow as needed, reset index to 0 each frame (no allocs after warm-up).
-	rectArena   []RectCmd
-	rectIdx     int
-	textArena   []TextCmd
-	textIdx     int
-	imageArena  []ImageCmd
-	imageIdx    int
-	clipArena   []ClipCmd
-	clipIdx     int
-	shadowArena []ShadowCmd
-	shadowIdx   int
-	shaderArena []ShaderCmd
-	shaderIdx   int
-	layerBase   int32
+	rectArena     []RectCmd
+	rectIdx       int
+	textArena     []TextCmd
+	textIdx       int
+	imageArena    []ImageCmd
+	imageIdx      int
+	clipArena     []ClipCmd
+	clipIdx       int
+	shadowArena   []ShadowCmd
+	shadowIdx     int
+	shaderArena   []ShaderCmd
+	shaderIdx     int
+	triangleArena []TrianglesCmd
+	triangleIdx   int
+	blurArena     []BlurCmd
+	blurIdx       int
+	layerBase     int32
 }
 
 // NewCommandBuffer creates an empty command buffer.
@@ -159,6 +193,8 @@ func (cb *CommandBuffer) Reset() {
 	cb.clipIdx = 0
 	cb.shadowIdx = 0
 	cb.shaderIdx = 0
+	cb.triangleIdx = 0
+	cb.blurIdx = 0
 	cb.layerBase = 0
 }
 
@@ -226,6 +262,32 @@ func (cb *CommandBuffer) acquireShader() *ShaderCmd {
 	return p
 }
 
+// acquireTriangles returns an arena slot with room for n vertices. The
+// backing slice is retained across frames so a dense vector frame does not
+// allocate on every draw.
+func (cb *CommandBuffer) acquireTriangles(n int) *TrianglesCmd {
+	if cb.triangleIdx >= len(cb.triangleArena) {
+		cb.triangleArena = append(cb.triangleArena, TrianglesCmd{})
+	}
+	p := &cb.triangleArena[cb.triangleIdx]
+	cb.triangleIdx++
+	if cap(p.Vertices) < n {
+		p.Vertices = make([]TriangleVertex, n)
+	} else {
+		p.Vertices = p.Vertices[:n]
+	}
+	return p
+}
+
+func (cb *CommandBuffer) acquireBlur() *BlurCmd {
+	if cb.blurIdx >= len(cb.blurArena) {
+		cb.blurArena = append(cb.blurArena, BlurCmd{})
+	}
+	p := &cb.blurArena[cb.blurIdx]
+	cb.blurIdx++
+	return p
+}
+
 func (cb *CommandBuffer) acquireShadow() *ShadowCmd {
 	if cb.shadowIdx >= len(cb.shadowArena) {
 		cb.shadowArena = append(cb.shadowArena, ShadowCmd{})
@@ -268,6 +330,36 @@ func (cb *CommandBuffer) DrawImage(cmd ImageCmd, zOrder int32, opacity float32) 
 		ZOrder:  zOrder,
 		Opacity: opacity,
 		Image:   ic,
+	})
+}
+
+// DrawTriangles records a solid-colour triangle list in logical coordinates.
+// The slice is copied into the command arena, so the caller may reuse it.
+func (cb *CommandBuffer) DrawTriangles(vertices []TriangleVertex, zOrder int32, opacity float32) {
+	if len(vertices) < 3 {
+		return
+	}
+	n := len(vertices) - len(vertices)%3
+	tc := cb.acquireTriangles(n)
+	copy(tc.Vertices, vertices[:n])
+	cb.place(Command{
+		Type:      CmdTriangles,
+		ZOrder:    zOrder,
+		Opacity:   opacity,
+		Triangles: tc,
+	})
+}
+
+// DrawBlur blurs the backdrop inside cmd.Bounds and tints it. Emit it after
+// the content it should blur and before the modal UI that sits on top.
+func (cb *CommandBuffer) DrawBlur(cmd BlurCmd, zOrder int32, opacity float32) {
+	bc := cb.acquireBlur()
+	*bc = cmd
+	cb.place(Command{
+		Type:    CmdBlur,
+		ZOrder:  zOrder,
+		Opacity: opacity,
+		Blur:    bc,
 	})
 }
 
@@ -477,6 +569,20 @@ func transformCommand(cmd *Command, dx, dy, alpha float32) {
 			cmd.Shader.Bounds.X += dx
 			cmd.Shader.Bounds.Y += dy
 		}
+	case CmdBlur:
+		if cmd.Blur != nil {
+			cmd.Blur.Bounds.X += dx
+			cmd.Blur.Bounds.Y += dy
+		}
+	case CmdTriangles:
+		if cmd.Triangles != nil {
+			// Vertices live in the arena and are owned by this command, so
+			// unlike Glyphs they can be translated in place.
+			for i := range cmd.Triangles.Vertices {
+				cmd.Triangles.Vertices[i].X += dx
+				cmd.Triangles.Vertices[i].Y += dy
+			}
+		}
 	case CmdText:
 		if cmd.Text != nil {
 			cmd.Text.X += dx
@@ -587,6 +693,14 @@ var ErrShaderGPUUnsupported = errors.New("render: shader command is evaluated by
 // ShaderFallback is the explicit GPU-backend path for a shader command.
 // Calling it records that the command was seen and not executed.
 func ShaderFallback() error { return ErrShaderGPUUnsupported }
+
+// ErrBlurGPUUnsupported is returned by backends that cannot sample their own
+// framebuffer. They must still draw the tint so the modal stays legible.
+var ErrBlurGPUUnsupported = errors.New("render: backdrop blur unsupported by this backend")
+
+// BlurFallback records that a blur command was seen but only the scrim half
+// could be rendered. Backends call it instead of silently ignoring CmdBlur.
+func BlurFallback() error { return ErrBlurGPUUnsupported }
 
 // Len returns the number of commands.
 func (cb *CommandBuffer) Len() int {

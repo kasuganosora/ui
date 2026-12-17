@@ -100,6 +100,40 @@ func (b *Backend) renderAllCommands(cmd CommandBuffer, commands []render.Command
 			b.writeShadowVertices(c)
 			batch.count += 6
 
+		case render.CmdTriangles:
+			if c.Triangles == nil {
+				continue
+			}
+			// Triangles use the same RectVertex layout as CmdRect, so they
+			// can join an existing rect batch with no pipeline switch.
+			if batch.pipelineType != render.CmdRect || batch.count == 0 {
+				b.flushBatch(cmd, &batch)
+				batch.pipelineType = render.CmdRect
+				batch.vertexStart = b.frameVertexOffset
+				batch.count = 0
+			}
+			batch.count += b.writeTriangleVertices(c)
+
+		case render.CmdBlur:
+			// No vkCmdCopyImage pass yet: draw the scrim through the rect
+			// batch so the modal is still legible on this backend.
+			b.flushBatch(cmd, &batch)
+			_ = render.BlurFallback()
+			if c.Blur != nil {
+				scrim := render.Command{
+					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint},
+					Opacity: c.Opacity,
+				}
+				b.writeRectVertices(scrim)
+				_, _, _ = syscallN(b.loader.vkCmdBindPipeline,
+					uintptr(cmd), uintptr(PipelineBindPointGraphics), uintptr(b.rectPipeline))
+				vb := b.vertexBuffers[b.currentFrame]
+				start := b.frameVertexOffset - uint64(6*int(unsafe.Sizeof(RectVertex{})))
+				_, _, _ = syscallN(b.loader.vkCmdBindVertexBuffers,
+					uintptr(cmd), 0, 1, uintptr(unsafe.Pointer(&vb)), uintptr(unsafe.Pointer(&start)))
+				_, _, _ = syscallN(b.loader.vkCmdDraw, uintptr(cmd), 6, 1, 0, 0)
+			}
+
 		case render.CmdShader:
 			b.flushBatch(cmd, &batch)
 			_ = render.ShaderFallback()
@@ -259,6 +293,33 @@ func (b *Backend) writeRectVertices(c render.Command) {
 	vertices := [6]RectVertex{v0, v1, v2, v0, v2, v3}
 	vertexData := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), len(vertices)*int(unsafe.Sizeof(RectVertex{})))
 	b.writeVertexData(vertexData)
+}
+
+// writeTriangleVertices writes a real triangle list into the rect pipeline's
+// vertex stream. The rect SDF is given a screen-sized box with zero radii so
+// it never clips the geometry; UV stays in screen space for fwidth(dist).
+func (b *Backend) writeTriangleVertices(c render.Command) int {
+	tc := c.Triangles
+	if tc == nil || len(tc.Vertices) < 3 {
+		return 0
+	}
+	logW := float32(b.width) / b.dpiScale
+	logH := float32(b.height) / b.dpiScale
+	physW, physH := float32(b.width), float32(b.height)
+	vertices := make([]RectVertex, len(tc.Vertices))
+	for i, v := range tc.Vertices {
+		vertices[i] = RectVertex{
+			PosX:   (v.X/logW)*2 - 1,
+			PosY:   (v.Y/logH)*2 - 1,
+			U:      v.X / logW,
+			V:      v.Y / logH,
+			ColorR: v.R, ColorG: v.G, ColorB: v.B, ColorA: v.A * c.Opacity,
+			RectW: physW, RectH: physH,
+		}
+	}
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), len(vertices)*int(unsafe.Sizeof(RectVertex{})))
+	b.writeVertexData(data)
+	return len(vertices)
 }
 
 // writeShadowVertices writes 6 vertices for a shadow command.

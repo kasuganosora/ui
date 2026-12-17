@@ -196,6 +196,8 @@ var (
 	selSetFragmentSamplerState            uintptr
 	selSetScissorRect                     uintptr
 	selSetViewport                        uintptr
+	selBlitCommandEncoder                 uintptr
+	selCopyFromTextureToTexture           uintptr
 
 	// device
 	selNewCommandQueueSel                   uintptr
@@ -371,6 +373,8 @@ func init() {
 	selCurrentRenderPassDescriptor = sel("currentRenderPassDescriptor")
 	selRenderCommandEncoderWithDescriptor = sel("renderCommandEncoderWithDescriptor:")
 	selEndEncoding = sel("endEncoding")
+	selBlitCommandEncoder = sel("blitCommandEncoder")
+	selCopyFromTextureToTexture = sel("copyFromTexture:toTexture:")
 	selPresentDrawable = sel("presentDrawable:")
 	selCommit = sel("commit")
 	selWaitUntilCompleted = sel("waitUntilCompleted")

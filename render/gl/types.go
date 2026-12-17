@@ -130,8 +130,13 @@ type RectVertex struct {
 
 // TexturedVertex for text glyphs and images.
 // 8 float32 fields = 32 bytes per vertex.
+// TexturedVertex is 14 float32 = 56 bytes. The SDF fields carry
+// ImageCmd.Corners for the image pipeline and match the Vulkan textured
+// vertex layout; text leaves them zero (no masking).
 type TexturedVertex struct {
-	PosX, PosY                     float32 // NDC position
-	U, V                           float32 // Texture UV
-	ColorR, ColorG, ColorB, ColorA float32 // Tint color
+	PosX, PosY                             float32 // NDC position
+	U, V                                   float32 // Texture UV
+	ColorR, ColorG, ColorB, ColorA         float32 // Tint color
+	RectW, RectH                           float32 // SDF rect size in physical px
+	RadiusTL, RadiusTR, RadiusBR, RadiusBL float32 // SDF corner radii
 }
