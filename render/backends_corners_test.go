@@ -45,12 +45,12 @@ func TestAllTexturedBackendsMaskImageCorners(t *testing.T) {
 		{
 			name: "metal vertex layout",
 			file: "metal/backend.go",
-			want: []string{"RectW, RectH", "RadiusTL, RadiusTR, RadiusBR, RadiusBL", "setAttr(3", "setAttr(4", "uintptr(56)"},
+			want: []string{"RectW, RectH", "RadiusTL, RadiusTR, RadiusBR, RadiusBL", "setAttr(3", "setAttr(4", "setAttr(5", "uintptr(60)"},
 		},
 		{
 			name: "metal vertex shader",
 			file: "metal/shaders.go",
-			want: []string{"rectSize [[attribute(3)]]", "radii    [[attribute(4)]]", "out.rectSize", "out.radii"},
+			want: []string{"rectSize   [[attribute(3)]]", "radii      [[attribute(4)]]", "out.rectSize", "out.radii"},
 		},
 		{
 			name: "metal image shader",

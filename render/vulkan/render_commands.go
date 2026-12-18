@@ -121,7 +121,7 @@ func (b *Backend) renderAllCommands(cmd CommandBuffer, commands []render.Command
 			_ = render.BlurFallback()
 			if c.Blur != nil {
 				scrim := render.Command{
-					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint},
+					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint, Corners: c.Blur.Corners},
 					Opacity: c.Opacity,
 				}
 				b.writeRectVertices(scrim)

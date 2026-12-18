@@ -172,13 +172,14 @@ fragment float4 shadowFragment(ShadowVarying in [[stage_in]]) {
 // TEXTURED PIPELINE (shared vertex shader for text and image)
 // ============================================================
 
-// Input from vertex buffer (TexturedVertex: 14 float32 = 56 bytes)
+// Input from vertex buffer (TexturedVertex: 15 float32 = 60 bytes)
 struct TexturedVertexIn {
-    float2 pos      [[attribute(0)]];
-    float2 uv       [[attribute(1)]];
-    float4 color    [[attribute(2)]];
-    float2 rectSize [[attribute(3)]];
-    float4 radii    [[attribute(4)]];
+    float2 pos        [[attribute(0)]];
+    float2 uv         [[attribute(1)]];
+    float4 color      [[attribute(2)]];
+    float2 rectSize   [[attribute(3)]];
+    float4 radii      [[attribute(4)]];
+    float  blurRadius [[attribute(5)]];
 };
 
 struct TexturedVarying {
@@ -187,6 +188,7 @@ struct TexturedVarying {
     float4 color;
     float2 rectSize;
     float4 radii;
+    float  blurRadius;
 };
 
 vertex TexturedVarying texturedVertex(TexturedVertexIn in [[stage_in]]) {
@@ -195,8 +197,9 @@ vertex TexturedVarying texturedVertex(TexturedVertexIn in [[stage_in]]) {
     out.uv       = in.uv;
     // Color is pre-multiplied sRGB; convert to linear for sRGB framebuffer
     out.color    = float4(srgbToLinear(in.color.rgb), in.color.a);
-    out.rectSize = in.rectSize;
-    out.radii    = in.radii;
+    out.rectSize   = in.rectSize;
+    out.radii      = in.radii;
+    out.blurRadius = in.blurRadius;
     return out;
 }
 
@@ -242,8 +245,11 @@ fragment float4 imageFragment(
 // ============================================================
 // BACKDROP BLUR PIPELINE
 // ============================================================
-// texturedVertex is reused. rectSize.x carries the blur radius in physical
-// pixels; in.color.rgb is the darkening factor (already converted to linear).
+// texturedVertex is reused. blurRadius carries the blur strength in physical
+// pixels, rectSize the bounds size and radii the BlurCmd.Corners (both in
+// physical pixels). in.uv is now the LOCAL quad UV (0..1) so the same SDF as
+// CmdRect/CmdImage can round the region; the backdrop coordinate comes from
+// clipPos. in.color.rgb is the darkening factor (already converted to linear).
 // The sampled backdrop is the current drawable copied just before this pass,
 // so this is a real blur of the content behind a modal, not a flat scrim.
 fragment float4 blurFragment(
@@ -252,11 +258,13 @@ fragment float4 blurFragment(
     sampler          smp      [[sampler(0)]])
 {
     float2 texel = 1.0 / float2(backdrop.get_width(), backdrop.get_height());
+    // clipPos is in drawable pixels, so this reconstructs the window-normalized
+    // UV the old vertex stream carried; in.uv is free for the rounded-rect SDF.
+    float2 uv = in.clipPos.xy * texel;
     // Keep neighbouring taps close enough for a smooth kernel. A wide step
     // with few taps produces scanline-like ghosting instead of a blur; a real
     // separable pass would need another scratch texture and encoder.
-    float2 r = texel * max(in.rectSize.x, 0.0) * 0.20;
-    float2 uv = in.uv;
+    float2 r = texel * max(in.blurRadius, 0.0) * 0.20;
 
     float4 sum = backdrop.sample(smp, uv) * 0.14;
     // Inner and outer rings on the axes plus an outer diagonal ring give a
@@ -278,6 +286,17 @@ fragment float4 blurFragment(
     // Blend the scrim colour over the blurred backdrop. Both terms are linear
     // light: the _sRGB drawable is decoded on sample, and texturedVertex
     // converted in.color.rgb for us. The quad itself is opaque.
-    return float4(mix(sum.rgb, in.color.rgb, in.color.a), 1.0);
+    float4 result = float4(mix(sum.rgb, in.color.rgb, in.color.a), 1.0);
+    // BlurCmd.Corners: confine the blurred scrim to a rounded rect using the
+    // same SDF as CmdRect and imageFragment. Alpha blending (srcAlpha) leaves
+    // the original backdrop visible outside the corners.
+    if (in.rectSize.x > 0.0) {
+        float2 halfSize = in.rectSize * 0.5;
+        float2 p = (in.uv - 0.5) * in.rectSize;
+        float dist = roundedRectSDF(p, halfSize, in.radii);
+        float aa = fwidth(dist);
+        result.a *= 1.0 - smoothstep(0.0, aa, dist);
+    }
+    return result;
 }
 `

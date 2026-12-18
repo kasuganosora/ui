@@ -284,7 +284,7 @@ func (b *Backend) Submit(buf *render.CommandBuffer) {
 					// the modal stays legible and report the missing blur.
 					_ = render.BlurFallback()
 					b.renderRect(render.Command{
-						Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint},
+						Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint, Corners: c.Blur.Corners},
 						Opacity: c.Opacity,
 					})
 				}

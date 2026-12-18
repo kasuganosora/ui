@@ -47,13 +47,16 @@ type Command struct {
 }
 
 // BlurCmd blurs everything already painted behind Bounds and darkens it with
-// Tint (usually a translucent black scrim). Radius is in logical pixels.
-// This is a real backdrop blur: the current framebuffer is sampled, not a
-// flat colour over the content.
+// Tint (usually a translucent black scrim). This is a real backdrop blur: the
+// current framebuffer is sampled, not a flat colour over the content. All
+// values are in logical coordinates; Corners clips the region to a rounded
+// rect, and zero radii keep the full rectangle (a window-wide modal scrim).
+// Radius is the blur strength, not a corner radius.
 type BlurCmd struct {
-	Bounds uimath.Rect
-	Radius float32
-	Tint   uimath.Color
+	Bounds  uimath.Rect
+	Radius  float32
+	Tint    uimath.Color
+	Corners uimath.Corners
 }
 
 // TriangleVertex is a solid-colour vertex in logical (layout) coordinates.

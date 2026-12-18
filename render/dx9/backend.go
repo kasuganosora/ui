@@ -1014,7 +1014,7 @@ func (b *Backend) renderCommands(commands []render.Command) {
 			if c.Blur != nil {
 				_ = render.BlurFallback()
 				b.renderRectBatch([]render.Command{{
-					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint},
+					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint, Corners: c.Blur.Corners},
 					Opacity: c.Opacity,
 				}})
 			}

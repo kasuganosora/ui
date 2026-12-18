@@ -70,3 +70,98 @@ func TestBlurBackendContract(t *testing.T) {
 		}
 	}
 }
+
+// TestDrawBlurPreservesCorners guards the data side: callers can ask for a
+// rounded backdrop region and the four radii must survive the arena copy.
+func TestDrawBlurPreservesCorners(t *testing.T) {
+	cb := NewCommandBuffer()
+	corners := uimath.Corners{TopLeft: 14, TopRight: 6, BottomRight: 18, BottomLeft: 0}
+	cb.DrawBlur(BlurCmd{
+		Bounds:  uimath.NewRect(20, 30, 400, 600),
+		Radius:  18,
+		Tint:    uimath.RGBA(0, 0, 0, 0.55),
+		Corners: corners,
+	}, 5, 1)
+	cmds := cb.Commands()
+	if len(cmds) != 1 || cmds[0].Type != CmdBlur || cmds[0].Blur == nil {
+		t.Fatalf("want one blur command, got %+v", cmds)
+	}
+	if got := cmds[0].Blur.Corners; got != corners {
+		t.Errorf("corners = %+v, want %+v", got, corners)
+	}
+	cmd := cmds[0]
+	transformCommand(&cmd, 7, 9, 1)
+	if cmd.Blur.Bounds.X != 27 || cmd.Blur.Bounds.Y != 39 {
+		t.Errorf("translated bounds = %+v", cmd.Blur.Bounds)
+	}
+	if cmd.Blur.Corners != corners {
+		t.Errorf("transform changed the radii: %+v", cmd.Blur.Corners)
+	}
+}
+
+// TestBlurCornersBackendContract pins the rounded-blur shader and every
+// fallback scrim. Only Metal has a real backdrop pass; the other backends
+// still have to round the rect they draw instead of using a square scrim.
+func TestBlurCornersBackendContract(t *testing.T) {
+	checks := []struct {
+		name string
+		file string
+		want []string
+	}{
+		{
+			name: "metal blur shader",
+			file: "metal/shaders.go",
+			want: []string{
+				"blurRadius [[attribute(5)]]",
+				"float2 uv = in.clipPos.xy * texel;",
+				"max(in.blurRadius, 0.0)",
+				"roundedRectSDF(p, halfSize, in.radii)",
+				"result.a *= 1.0 - smoothstep",
+			},
+		},
+		{
+			name: "metal blur vertices",
+			file: "metal/backend.go",
+			want: []string{
+				"setAttr(5, mtlVertexFormatFloat, 56)",
+				"uintptr(60)",
+				"RadiusTL:   rad(bl.Corners.TopLeft)",
+				"BlurRadius: bl.Radius * s",
+				"Corners: bl.Corners",
+			},
+		},
+		{
+			name: "vulkan scrim",
+			file: "vulkan/render_commands.go",
+			want: []string{"Corners: c.Blur.Corners"},
+		},
+		{
+			name: "gl scrim",
+			file: "gl/backend.go",
+			want: []string{"Corners: c.Blur.Corners"},
+		},
+		{
+			name: "dx9 scrim",
+			file: "dx9/backend.go",
+			want: []string{"Corners: c.Blur.Corners"},
+		},
+		{
+			name: "dx11 scrim",
+			file: "dx11/backend.go",
+			want: []string{"Corners: c.Blur.Corners"},
+		},
+	}
+	for _, c := range checks {
+		t.Run(c.name, func(t *testing.T) {
+			data, err := os.ReadFile(c.file)
+			if err != nil {
+				t.Fatalf("read %s: %v", c.file, err)
+			}
+			for _, marker := range c.want {
+				if !strings.Contains(string(data), marker) {
+					t.Errorf("%s is missing %q", c.file, marker)
+				}
+			}
+		})
+	}
+}

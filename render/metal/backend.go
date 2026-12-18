@@ -38,16 +38,18 @@ type ShadowVertex struct {
 	Blur                                   float32
 }
 
-// TexturedVertex: 14 float32 = 56 bytes.
-// The last six floats carry SDF rounded-corner data for CmdImage; they match
-// the Vulkan textured.vert.glsl layout so all GPU backends honour
-// ImageCmd.Corners the same way. Text leaves them zero (no SDF masking).
+// TexturedVertex: 15 float32 = 60 bytes.
+// The six SDF floats carry rounded-corner data for CmdImage / CmdBlur; they
+// match the Vulkan textured.vert.glsl layout so GPU backends honour corners
+// the same way. Text leaves them zero. BlurRadius is only used by the blur
+// pipeline, where rectSize must stay free for the rounded-rect SDF.
 type TexturedVertex struct {
 	PosX, PosY                             float32
 	U, V                                   float32
 	ColorR, ColorG, ColorB, ColorA         float32
 	RectW, RectH                           float32
 	RadiusTL, RadiusTR, RadiusBR, RadiusBL float32
+	BlurRadius                             float32
 }
 
 // metalTexture holds GPU-side texture resources.
@@ -551,14 +553,15 @@ func (b *Backend) shadowVertexDescriptor() uintptr {
 	return vd
 }
 
-// texturedVertexDescriptor builds a MTLVertexDescriptor for TexturedVertex (56 bytes).
+// texturedVertexDescriptor builds a MTLVertexDescriptor for TexturedVertex (60 bytes).
 // Layout:
 //
-//	0: pos      float2  @ offset 0
-//	1: uv       float2  @ offset 8
-//	2: color    float4  @ offset 16
-//	3: rectSize float2  @ offset 32
-//	4: radii    float4  @ offset 40
+//	0: pos        float2  @ offset 0
+//	1: uv         float2  @ offset 8
+//	2: color      float4  @ offset 16
+//	3: rectSize   float2  @ offset 32
+//	4: radii      float4  @ offset 40
+//	5: blurRadius float   @ offset 56
 func (b *Backend) texturedVertexDescriptor() uintptr {
 	vdClass := objcClass("MTLVertexDescriptor")
 	var vd uintptr
@@ -582,10 +585,11 @@ func (b *Backend) texturedVertexDescriptor() uintptr {
 	setAttr(2, mtlVertexFormatFloat4, 16) // color
 	setAttr(3, mtlVertexFormatFloat2, 32) // rectSize
 	setAttr(4, mtlVertexFormatFloat4, 40) // radii
+	setAttr(5, mtlVertexFormatFloat, 56)  // blurRadius
 
 	layouts := msgSend(vd, selLayouts)
 	l0 := msgSend(layouts, selObjectAtIndexedSubscript, 0)
-	msgSend(l0, selSetStride, uintptr(56)) // sizeof(TexturedVertex)
+	msgSend(l0, selSetStride, uintptr(60)) // sizeof(TexturedVertex)
 	msgSend(l0, selSetStepFunction, uintptr(mtlVertexStepFunctionPerVertex))
 	msgSend(l0, selSetStepRate, uintptr(1))
 
@@ -1167,7 +1171,7 @@ func (b *Backend) drawImage(img *render.ImageCmd, opacity float32) {
 	rbl := img.Corners.BottomLeft * s
 
 	tv := func(x, y, u, v float32) TexturedVertex {
-		return TexturedVertex{x, y, u, v, r, g, bl, a, rw, rh, rtl, rtr, rbr, rbl}
+		return TexturedVertex{x, y, u, v, r, g, bl, a, rw, rh, rtl, rtr, rbr, rbl, 0}
 	}
 	vertices := [6]TexturedVertex{
 		tv(x0, y0, u0, v0),
@@ -1261,7 +1265,7 @@ func (b *Backend) ensureBlurSource() bool {
 
 // drawScrim is the legible fallback when the backdrop copy is unavailable.
 func (b *Backend) drawScrim(bl *render.BlurCmd, opacity float32) {
-	b.drawRect(&render.RectCmd{Bounds: bl.Bounds, FillColor: bl.Tint}, opacity)
+	b.drawRect(&render.RectCmd{Bounds: bl.Bounds, FillColor: bl.Tint, Corners: bl.Corners}, opacity)
 	_ = render.BlurFallback()
 }
 
@@ -1302,24 +1306,40 @@ func (b *Backend) drawBlur(bl *render.BlurCmd, opacity float32) {
 	r := bl.Bounds
 	x0, y0 := (r.X/logW)*2-1, 1-(r.Y/logH)*2
 	x1, y1 := ((r.X+r.Width)/logW)*2-1, 1-((r.Y+r.Height)/logH)*2
-	u0, v0 := r.X/logW, r.Y/logH
-	u1, v1 := (r.X+r.Width)/logW, (r.Y+r.Height)/logH
 	s := b.dpiScale
+	w, h := r.Width*s, r.Height*s
+	maxR := float32(0)
+	if w < h {
+		maxR = w / 2
+	} else {
+		maxR = h / 2
+	}
+	rad := func(v float32) float32 {
+		return float32Clamp(v*s, 0, maxR)
+	}
+	// Local UV (0..1) feeds the rounded-rect SDF; blurFragment reconstructs
+	// the backdrop UV from clipPos so both can be independent.
 	tv := func(px, py, u, v float32) TexturedVertex {
 		return TexturedVertex{
 			PosX: px, PosY: py, U: u, V: v,
 			ColorR: bl.Tint.R, ColorG: bl.Tint.G, ColorB: bl.Tint.B,
-			ColorA: bl.Tint.A * opacity,
-			RectW:  bl.Radius * s, // blur radius in physical pixels
+			ColorA:     bl.Tint.A * opacity,
+			RectW:      w,
+			RectH:      h,
+			RadiusTL:   rad(bl.Corners.TopLeft),
+			RadiusTR:   rad(bl.Corners.TopRight),
+			RadiusBR:   rad(bl.Corners.BottomRight),
+			RadiusBL:   rad(bl.Corners.BottomLeft),
+			BlurRadius: bl.Radius * s, // blur strength in physical pixels
 		}
 	}
 	vertices := [6]TexturedVertex{
-		tv(x0, y0, u0, v0),
-		tv(x1, y0, u1, v0),
-		tv(x1, y1, u1, v1),
-		tv(x0, y0, u0, v0),
-		tv(x1, y1, u1, v1),
-		tv(x0, y1, u0, v1),
+		tv(x0, y0, 0, 0),
+		tv(x1, y0, 1, 0),
+		tv(x1, y1, 1, 1),
+		tv(x0, y0, 0, 0),
+		tv(x1, y1, 1, 1),
+		tv(x0, y1, 0, 1),
 	}
 	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), 6*int(unsafe.Sizeof(TexturedVertex{})))
 	offset := b.writeVertices(data)
