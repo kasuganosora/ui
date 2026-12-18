@@ -683,7 +683,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
     float dist = roundedBoxSDF(p, elemHalf, input.radii);
     float blur = max(input.blur, 0.0);
     float alpha;
-    float aa = max(max(abs(ddx(dist)), abs(ddy(dist))), 0.5);
+    // fwidth = |ddx| + |ddy|, exactly like Metal's shadowFragment. Taking
+    // max(|ddx|,|ddy|) instead would halve the AA band on diagonal edges.
+    float aa = max(fwidth(dist), 0.5);
     if (blur < 1.0) {
         alpha = 1.0 - smoothstep(-aa, aa, dist);
     } else {

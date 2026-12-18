@@ -127,7 +127,7 @@ func TestBlurCornersBackendContract(t *testing.T) {
 				"uintptr(60)",
 				"RadiusTL:   rad(bl.Corners.TopLeft)",
 				"BlurRadius: bl.Radius * s",
-				"Corners: bl.Corners",
+				"Corners: bl.ClampedCorners()",
 			},
 		},
 		{

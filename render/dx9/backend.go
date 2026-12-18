@@ -470,7 +470,9 @@ float4 main(PS_INPUT input) : COLOR0 {
     float2 p = (input.uv - 0.5) * input.rectSize;
     float2 b = input.rectSize * 0.5;
     float dist = roundedBoxSDF(p, b, input.radius);
-    float aa = max(fwidth(dist), 0.5);
+    // Same outside-only AA band as Metal's rectFragment: the padded quad
+    // already extends one pixel past the shape, so no fwidth floor is needed.
+    float aa = fwidth(dist);
     float fillAlpha = 1.0 - smoothstep(0.0, aa, dist);
     if (input.borderWidth > 0.0) {
         float innerDist = dist + input.borderWidth;
@@ -530,7 +532,8 @@ float4 main(PS_INPUT input) : COLOR0 {
         float2 p = (input.uv - 0.5) * input.rectSize;
         float2 b = input.rectSize * 0.5;
         float dist = roundedBoxSDF(p, b, input.radius);
-        float aa = max(fwidth(dist), 0.5);
+        // Matches Metal's imageFragment SDF mask.
+        float aa = fwidth(dist);
         result.a *= 1.0 - smoothstep(0.0, aa, dist);
     }
     return result;
@@ -627,7 +630,9 @@ float4 main(PS_INPUT input) : COLOR0 {
     float2 elemHalf = input.elemSize * 0.5;
     float2 p        = (input.uv - 0.5) * input.elemSize;
     float  dist     = roundedRectSDF(p, elemHalf, input.radii);
-    float  aa       = 1.0;
+    // Metal's shadowFragment uses a symmetric AA band with a 0.5px floor to
+    // avoid smoothstep UB on uniform regions; do the same here.
+    float  aa       = max(fwidth(dist), 0.5);
     float  alpha;
     float  blur     = input.blur;
     if (blur < 1.0) {

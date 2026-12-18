@@ -1265,7 +1265,7 @@ func (b *Backend) ensureBlurSource() bool {
 
 // drawScrim is the legible fallback when the backdrop copy is unavailable.
 func (b *Backend) drawScrim(bl *render.BlurCmd, opacity float32) {
-	b.drawRect(&render.RectCmd{Bounds: bl.Bounds, FillColor: bl.Tint, Corners: bl.Corners}, opacity)
+	b.drawRect(&render.RectCmd{Bounds: bl.Bounds, FillColor: bl.Tint, Corners: bl.ClampedCorners()}, opacity)
 	_ = render.BlurFallback()
 }
 
@@ -1304,8 +1304,22 @@ func (b *Backend) drawBlur(bl *render.BlurCmd, opacity float32) {
 	logW := float32(b.width) / b.dpiScale
 	logH := float32(b.height) / b.dpiScale
 	r := bl.Bounds
-	x0, y0 := (r.X/logW)*2-1, 1-(r.Y/logH)*2
-	x1, y1 := ((r.X+r.Width)/logW)*2-1, 1-((r.Y+r.Height)/logH)*2
+	// Use the same 1px AA pad and extended UV as drawRect (and therefore as
+	// every fallback scrim's rect pipeline). The SDF's AA band extends outside
+	// the shape, so without the pad Metal alone hard-cuts the straight edges
+	// of a rounded blur; rectSize stays the *unpadded* physical bounds so the
+	// local SDF coordinates are still physical pixels. clipPos still drives
+	// the backdrop sample, so the pad cannot distort the blur itself.
+	const pad = float32(1.0)
+	qx, qy := r.X-pad, r.Y-pad
+	qw, qh := r.Width+2*pad, r.Height+2*pad
+	x0, y0 := (qx/logW)*2-1, 1-(qy/logH)*2
+	x1, y1 := ((qx+qw)/logW)*2-1, 1-((qy+qh)/logH)*2
+	uvL, uvT, uvR, uvB := float32(0), float32(0), float32(1), float32(1)
+	if r.Width > 0 && r.Height > 0 {
+		uvL, uvT = -pad/r.Width, -pad/r.Height
+		uvR, uvB = 1+pad/r.Width, 1+pad/r.Height
+	}
 	s := b.dpiScale
 	w, h := r.Width*s, r.Height*s
 	maxR := float32(0)
@@ -1317,7 +1331,7 @@ func (b *Backend) drawBlur(bl *render.BlurCmd, opacity float32) {
 	rad := func(v float32) float32 {
 		return float32Clamp(v*s, 0, maxR)
 	}
-	// Local UV (0..1) feeds the rounded-rect SDF; blurFragment reconstructs
+	// Padded local UV feeds the rounded-rect SDF; blurFragment reconstructs
 	// the backdrop UV from clipPos so both can be independent.
 	tv := func(px, py, u, v float32) TexturedVertex {
 		return TexturedVertex{
@@ -1334,12 +1348,12 @@ func (b *Backend) drawBlur(bl *render.BlurCmd, opacity float32) {
 		}
 	}
 	vertices := [6]TexturedVertex{
-		tv(x0, y0, 0, 0),
-		tv(x1, y0, 1, 0),
-		tv(x1, y1, 1, 1),
-		tv(x0, y0, 0, 0),
-		tv(x1, y1, 1, 1),
-		tv(x0, y1, 0, 1),
+		tv(x0, y0, uvL, uvT),
+		tv(x1, y0, uvR, uvT),
+		tv(x1, y1, uvR, uvB),
+		tv(x0, y0, uvL, uvT),
+		tv(x1, y1, uvR, uvB),
+		tv(x0, y1, uvL, uvB),
 	}
 	data := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), 6*int(unsafe.Sizeof(TexturedVertex{})))
 	offset := b.writeVertices(data)
