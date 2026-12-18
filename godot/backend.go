@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 
 	uimath "github.com/kasuganosora/ui/math"
 	"github.com/kasuganosora/ui/platform"
@@ -123,41 +124,60 @@ func (b *SoftwareBackend) executeCommands(cmds []render.Command) {
 			if cmd.Shader != nil {
 				b.drawShader(cmd.Shader, cmd.Opacity, dpi)
 			}
+		case render.CmdTriangles:
+			if cmd.Triangles != nil {
+				b.drawTriangles(cmd.Triangles, cmd.Opacity, dpi)
+			}
+		case render.CmdBlur:
+			if cmd.Blur != nil {
+				b.drawBlur(cmd.Blur, cmd.Opacity, dpi)
+			}
 		}
 	}
 }
 
-// drawRect fills a rectangle with alpha blending.
+// drawRect fills a rounded rectangle with alpha blending, using the same SDF,
+// outside-only AA band and border blending as Metal's rectFragment. The one
+// physical-pixel pad around the quad is the CPU equivalent of Metal's 1px AA
+// pad; blendPixel keeps the scissor and framebuffer clipping.
 func (b *SoftwareBackend) drawRect(rc *render.RectCmd, opacity float32, dpi float32) {
-	bounds := rc.Bounds
-	px := int(bounds.X * dpi)
-	py := int(bounds.Y * dpi)
-	pw := int(bounds.Width * dpi)
-	ph := int(bounds.Height * dpi)
-
-	fc := rc.FillColor
-	if !fc.IsTransparent() {
-		a := fc.A * opacity
-		r8, g8, b8, _ := fc.RGBA8()
-		b.fillRect(px, py, pw, ph, r8, g8, b8, a)
+	x, y, w, h, radii := sdfBounds(rc.Bounds, rc.Corners, dpi)
+	if w <= 0 || h <= 0 || dpi <= 0 {
+		return
 	}
-
-	// Border
-	if rc.BorderWidth > 0 && !rc.BorderColor.IsTransparent() {
-		bw := int(rc.BorderWidth * dpi)
-		if bw < 1 {
-			bw = 1
+	fc := rc.FillColor
+	border := rc.BorderWidth * dpi
+	hasBorder := border > 0 && !rc.BorderColor.IsTransparent()
+	bc := rc.BorderColor
+	halfW, halfH := w/2, h/2
+	cx, cy := x+halfW, y+halfH
+	const pad = float32(1.0)
+	x0 := int(math.Floor(float64(x - pad)))
+	y0 := int(math.Floor(float64(y - pad)))
+	x1 := int(math.Ceil(float64(x + w + pad)))
+	y1 := int(math.Ceil(float64(y + h + pad)))
+	for py := y0; py < y1; py++ {
+		pY := float32(py) + 0.5 - cy
+		for px := x0; px < x1; px++ {
+			pX := float32(px) + 0.5 - cx
+			dist := roundedRectSDF(pX, pY, halfW, halfH, radii)
+			fillAlpha := surfaceCoverage(dist)
+			if fillAlpha <= 0 {
+				continue
+			}
+			r, g, bl := fc.R, fc.G, fc.B
+			a := fc.A
+			if hasBorder {
+				// rectFragment: mix(borderColor, color, fillMask)
+				fillMask := surfaceCoverage(dist + border)
+				r = bc.R + (fc.R-bc.R)*fillMask
+				g = bc.G + (fc.G-bc.G)*fillMask
+				bl = bc.B + (fc.B-bc.B)*fillMask
+				a = bc.A + (fc.A-bc.A)*fillMask
+			}
+			r8, g8, b8, _ := uimath.NewColor(r, g, bl, a).RGBA8()
+			b.blendPixel(px, py, r8, g8, b8, a*opacity*fillAlpha)
 		}
-		a := rc.BorderColor.A * opacity
-		r8, g8, b8, _ := rc.BorderColor.RGBA8()
-		// Top
-		b.fillRect(px, py, pw, bw, r8, g8, b8, a)
-		// Bottom
-		b.fillRect(px, py+ph-bw, pw, bw, r8, g8, b8, a)
-		// Left
-		b.fillRect(px, py+bw, bw, ph-bw*2, r8, g8, b8, a)
-		// Right
-		b.fillRect(px+pw-bw, py+bw, bw, ph-bw*2, r8, g8, b8, a)
 	}
 }
 
@@ -303,6 +323,13 @@ func (b *SoftwareBackend) drawImage(ic *render.ImageCmd, opacity float32, dpi fl
 		return
 	}
 
+	// imageFragment multiplies the sampled alpha by the same roundedRectSDF
+	// coverage used by CmdRect. rectSize is the physical dst size and the
+	// radii are scaled by DPIScale, exactly like Metal's TexturedVertex.
+	xPhys, yPhys, swPhys, shPhys, radii := sdfBounds(dst, ic.Corners, dpi)
+	halfW, halfH := swPhys/2, shPhys/2
+	cx, cy := xPhys+halfW, yPhys+halfH
+
 	src := ic.SrcRect
 	tint := ic.Tint
 	if tint.A <= 0 {
@@ -338,31 +365,66 @@ func (b *SoftwareBackend) drawImage(ic *render.ImageCmd, opacity float32, dpi fl
 			fb := sb * tint.B
 			fa := sa * tint.A * opacity
 
+			dist := roundedRectSDF(float32(dx+px)+0.5-cx, float32(dy+py)+0.5-cy, halfW, halfH, radii)
+			coverage := surfaceCoverage(dist)
+			if coverage <= 0 {
+				continue
+			}
+
 			r8 := uint8(clampf(fr, 0, 1) * 255)
 			g8 := uint8(clampf(fg, 0, 1) * 255)
 			b8 := uint8(clampf(fb, 0, 1) * 255)
-			b.blendPixel(dx+px, dy+py, r8, g8, b8, fa)
+			b.blendPixel(dx+px, dy+py, r8, g8, b8, fa*coverage)
 		}
 	}
 }
 
-// drawShadow renders a simplified box shadow (solid color, no blur for v1).
+// drawShadow evaluates the same rounded-rect SDF and Gaussian falloff as
+// Metal's shadowFragment. All sizes and radii are physical pixels, and the
+// quad is expanded by blur*2+pad just like Metal's drawShadow.
 func (b *SoftwareBackend) drawShadow(sc *render.ShadowCmd, opacity float32, dpi float32) {
-	// Expand bounds by spread + offset
-	sx := sc.Bounds.X + sc.OffsetX - sc.SpreadRadius
-	sy := sc.Bounds.Y + sc.OffsetY - sc.SpreadRadius
-	sw := sc.Bounds.Width + sc.SpreadRadius*2
-	sh := sc.Bounds.Height + sc.SpreadRadius*2
+	spread := sc.SpreadRadius
+	blur := sc.BlurRadius
+	elemW := sc.Bounds.Width + 2*spread
+	elemH := sc.Bounds.Height + 2*spread
+	if elemW < 1 {
+		elemW = 1
+	}
+	if elemH < 1 {
+		elemH = 1
+	}
+	const pad = float32(1.0)
+	expand := blur*2 + pad
 
-	px := int(sx * dpi)
-	py := int(sy * dpi)
-	pw := int(sw * dpi)
-	ph := int(sh * dpi)
+	cx := (sc.Bounds.X + sc.OffsetX + sc.Bounds.Width/2) * dpi
+	cy := (sc.Bounds.Y + sc.OffsetY + sc.Bounds.Height/2) * dpi
+	halfW, halfH := elemW*dpi/2, elemH*dpi/2
+	maxR := min(elemW, elemH) * 0.5
+	radii := sdfRadii{
+		TL: clampf(sc.Corners.TopLeft+spread, 0, maxR) * dpi,
+		TR: clampf(sc.Corners.TopRight+spread, 0, maxR) * dpi,
+		BR: clampf(sc.Corners.BottomRight+spread, 0, maxR) * dpi,
+		BL: clampf(sc.Corners.BottomLeft+spread, 0, maxR) * dpi,
+	}
+	blurPhys := blur * dpi
 
-	// Use shadow color with reduced alpha (approximation of blur)
-	a := sc.Color.A * opacity * 0.5
+	x0 := int(math.Floor(float64(cx - halfW - expand*dpi)))
+	y0 := int(math.Floor(float64(cy - halfH - expand*dpi)))
+	x1 := int(math.Ceil(float64(cx + halfW + expand*dpi)))
+	y1 := int(math.Ceil(float64(cy + halfH + expand*dpi)))
 	r8, g8, b8, _ := sc.Color.RGBA8()
-	b.fillRect(px, py, pw, ph, r8, g8, b8, a)
+	for py := y0; py < y1; py++ {
+		pY := float32(py) + 0.5 - cy
+		for px := x0; px < x1; px++ {
+			pX := float32(px) + 0.5 - cx
+			dist := roundedRectSDF(pX, pY, halfW, halfH, radii)
+			alpha := shadowCoverage(dist, blurPhys)
+			if alpha <= 0 {
+				continue
+			}
+			b.blendPixel(px, py, r8, g8, b8, sc.Color.A*opacity*alpha)
+		}
+	}
 }
 
 // fillRect fills a solid rectangle with alpha blending, respecting the scissor.

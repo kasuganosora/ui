@@ -150,6 +150,7 @@ func TestAllBackendsDrawTriangles(t *testing.T) {
 		"vulkan/render_commands.go",
 		"dx9/backend.go",
 		"dx11/backend.go",
+		"../godot/backend.go",
 	} {
 		data, err := os.ReadFile(file)
 		if err != nil {
