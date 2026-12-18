@@ -121,7 +121,7 @@ func (b *Backend) renderAllCommands(cmd CommandBuffer, commands []render.Command
 			_ = render.BlurFallback()
 			if c.Blur != nil {
 				scrim := render.Command{
-					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint, Corners: c.Blur.Corners},
+					Rect:    &render.RectCmd{Bounds: c.Blur.Bounds, FillColor: c.Blur.Tint, Corners: c.Blur.ClampedCorners()},
 					Opacity: c.Opacity,
 				}
 				b.writeRectVertices(scrim)
@@ -202,9 +202,10 @@ func (b *Backend) flushBatch(cmd CommandBuffer, batch *batchState) {
 	batch.count = 0
 }
 
-// writeRectVertices writes 6 vertices for a rect command into the vertex buffer
-// without binding pipeline or issuing a draw call.
-func (b *Backend) writeRectVertices(c render.Command) {
+// rectQuad builds the 6 rect-pipeline vertices for one command. It is pure
+// (only reads b.width/height/dpiScale) so the rounded-scrim geometry can be
+// unit tested without a Vulkan device.
+func (b *Backend) rectQuad(c render.Command) [6]RectVertex {
 	rect := c.Rect
 	opacity := c.Opacity
 
@@ -290,7 +291,13 @@ func (b *Backend) writeRectVertices(c render.Command) {
 	v3.ColorB = bl
 	v3.ColorA = a
 
-	vertices := [6]RectVertex{v0, v1, v2, v0, v2, v3}
+	return [6]RectVertex{v0, v1, v2, v0, v2, v3}
+}
+
+// writeRectVertices writes 6 vertices for a rect command into the vertex buffer
+// without binding pipeline or issuing a draw call.
+func (b *Backend) writeRectVertices(c render.Command) {
+	vertices := b.rectQuad(c)
 	vertexData := unsafe.Slice((*byte)(unsafe.Pointer(&vertices[0])), len(vertices)*int(unsafe.Sizeof(RectVertex{})))
 	b.writeVertexData(vertexData)
 }

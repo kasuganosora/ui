@@ -356,6 +356,11 @@ func (cb *CommandBuffer) DrawTriangles(vertices []TriangleVertex, zOrder int32, 
 // DrawBlur blurs the backdrop inside cmd.Bounds and tints it. Emit it after
 // the content it should blur and before the modal UI that sits on top.
 func (cb *CommandBuffer) DrawBlur(cmd BlurCmd, zOrder int32, opacity float32) {
+	// Normalise the radii once, in logical pixels, so every backend sees the
+	// same clamped values. Metal's drawBlur already clamped in physical px;
+	// doing it here makes the Vulkan / GL / DX fallback scrims match exactly,
+	// and a radius larger than the shape cannot invert roundedRectSDF.
+	cmd.Corners = cmd.ClampedCorners()
 	bc := cb.acquireBlur()
 	*bc = cmd
 	cb.place(Command{
@@ -364,6 +369,36 @@ func (cb *CommandBuffer) DrawBlur(cmd BlurCmd, zOrder int32, opacity float32) {
 		Opacity: opacity,
 		Blur:    bc,
 	})
+}
+
+// ClampedCorners caps each corner at half the smaller bound, matching the
+// clamp Metal's real blur pass applies before scaling by DPI. Backends that
+// build a scrim rect from a BlurCmd (Vulkan/GL/DX fallback) call this too, so
+// a BlurCmd that bypassed DrawBlur cannot feed oversized radii into the SDF.
+func (cmd BlurCmd) ClampedCorners() uimath.Corners {
+	c := cmd.Corners
+	maxR := cmd.Bounds.Width
+	if cmd.Bounds.Height < maxR {
+		maxR = cmd.Bounds.Height
+	}
+	maxR /= 2
+	if maxR < 0 {
+		maxR = 0
+	}
+	clamp := func(v float32) float32 {
+		if v < 0 {
+			return 0
+		}
+		if v > maxR {
+			return maxR
+		}
+		return v
+	}
+	c.TopLeft = clamp(c.TopLeft)
+	c.TopRight = clamp(c.TopRight)
+	c.BottomRight = clamp(c.BottomRight)
+	c.BottomLeft = clamp(c.BottomLeft)
+	return c
 }
 
 // DrawShader records a per-pixel shader. The software backend evaluates Program

@@ -133,22 +133,39 @@ func TestBlurCornersBackendContract(t *testing.T) {
 		{
 			name: "vulkan scrim",
 			file: "vulkan/render_commands.go",
-			want: []string{"Corners: c.Blur.Corners"},
+			want: []string{
+				"Corners: c.Blur.ClampedCorners()",
+				"b.rectPipeline",
+				"RadiusTL:    rect.Corners.TopLeft * s",
+				"RadiusTR:    rect.Corners.TopRight * s",
+				"RadiusBR:    rect.Corners.BottomRight * s",
+				"RadiusBL:    rect.Corners.BottomLeft * s",
+				"RectW: w * s, RectH: h * s",
+			},
+		},
+		{
+			name: "vulkan rect SDF shader",
+			file: "vulkan/shaders/rect.frag.glsl",
+			want: []string{
+				"roundedRectSDF(p, halfSize, fragRadii)",
+				"fillAlpha = 1.0 - smoothstep(0.0, aa, dist)",
+				"fragColor.a * fillAlpha",
+			},
 		},
 		{
 			name: "gl scrim",
 			file: "gl/backend.go",
-			want: []string{"Corners: c.Blur.Corners"},
+			want: []string{"Corners: c.Blur.ClampedCorners()"},
 		},
 		{
 			name: "dx9 scrim",
 			file: "dx9/backend.go",
-			want: []string{"Corners: c.Blur.Corners"},
+			want: []string{"Corners: c.Blur.ClampedCorners()"},
 		},
 		{
 			name: "dx11 scrim",
 			file: "dx11/backend.go",
-			want: []string{"Corners: c.Blur.Corners"},
+			want: []string{"Corners: c.Blur.ClampedCorners()"},
 		},
 	}
 	for _, c := range checks {
@@ -163,5 +180,49 @@ func TestBlurCornersBackendContract(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDrawBlurClampsCorners is the Metal/Vulkan parity guard. Metal's real
+// blur pass clamps radii to half the smaller bound; clamping at DrawBlur means
+// the Vulkan fallback scrim gets exactly the same values instead of feeding an
+// oversized radius into roundedRectSDF.
+func TestDrawBlurClampsCorners(t *testing.T) {
+	cb := NewCommandBuffer()
+	cb.DrawBlur(BlurCmd{
+		Bounds:  uimath.NewRect(0, 0, 100, 40),
+		Radius:  12,
+		Corners: uimath.Corners{TopLeft: 50, TopRight: 7, BottomRight: -3, BottomLeft: 20},
+	}, 0, 1)
+	got := cb.Commands()[0].Blur.Corners
+	want := uimath.Corners{TopLeft: 20, TopRight: 7, BottomRight: 0, BottomLeft: 20}
+	if got != want {
+		t.Fatalf("clamped corners = %+v, want %+v", got, want)
+	}
+	// A degenerate bound cannot produce a negative clamp ceiling.
+	cb.Reset()
+	cb.DrawBlur(BlurCmd{Bounds: uimath.NewRect(0, 0, 0, 0), Corners: uimath.CornersAll(30)}, 0, 1)
+	if got := cb.Commands()[0].Blur.Corners; got != (uimath.Corners{}) {
+		t.Errorf("degenerate bounds corners = %+v, want zero", got)
+	}
+}
+
+// TestVulkanBlurFallbackUsesCompiledSDF makes sure the fallback scrim really
+// goes through the rounded-rect pipeline whose SPIR-V contains the SDF, not a
+// separate flat-colour path that would ignore the radii.
+func TestVulkanBlurFallbackUsesCompiledSDF(t *testing.T) {
+	spv, err := os.ReadFile("vulkan/shaders/rect.frag.spv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(spv), "roundedRectSDF") {
+		t.Error("rect.frag.spv has no roundedRectSDF; the Vulkan scrim would be square")
+	}
+	src, err := os.ReadFile("vulkan/render_commands.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "c.Blur.ClampedCorners()") {
+		t.Error("vulkan fallback does not use the shared corner clamp path")
 	}
 }
