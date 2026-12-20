@@ -47,3 +47,32 @@ func TestTabsOwnTheirHeaderPadding(t *testing.T) {
 		t.Errorf("reset padding width %.1f, want %.1f", got, before)
 	}
 }
+
+func TestTabsHoverUsesTheme(t *testing.T) {
+	for _, placement := range []TabPlacement{TabPlacementTop, TabPlacementLeft} {
+		for _, theme := range []TabTheme{TabThemeNormal, TabThemeCard} {
+			tree := newTestTree()
+			cfg := cfgWithTextRenderer()
+			cfg.TextColor, cfg.BgColor = cfg.BgColor, cfg.TextColor
+			tabs := NewTabs(tree, []TabPanel{{Value: "one", Label: "One"}, {Value: "two", Label: "Two"}}, cfg)
+			tabs.SetPlacement(placement)
+			tabs.SetTheme(theme)
+			setBounds(tree, tabs, 10, 10, 400, 300)
+			tree.SetHovered(tabs.tabIDs[1], true)
+			buf := render.NewCommandBuffer()
+			tabs.Draw(buf)
+			bounds := tree.Get(tabs.tabIDs[1]).Layout().Bounds
+			found := false
+			for _, cmd := range buf.Commands() {
+				if cmd.Rect != nil && cmd.Rect.Bounds.X == bounds.X && cmd.Rect.Bounds.Y == bounds.Y &&
+					cmd.Rect.FillColor == hoverSurface(cfg, 0.06) {
+					found = true
+				}
+			}
+			tabs.Destroy()
+			if !found {
+				t.Errorf("missing themed hover for placement %v, theme %v", placement, theme)
+			}
+		}
+	}
+}

@@ -295,3 +295,25 @@ func TestEventTypeConstants(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowSizeHints(t *testing.T) {
+	w := &Window{}
+	w.SetMinSize(672, 690)
+	h := w.sizeHints()
+	if h.Flags != PMinSize || h.MinWidth != 672 || h.MinHeight != 690 {
+		t.Fatalf("minimum: %+v", h)
+	}
+	w.SetMaxSize(0, 900)
+	h = w.sizeHints()
+	if h.Flags != PMinSize|PMaxSize || h.MinWidth != 672 || h.MaxHeight != 900 || h.MaxWidth < h.MinWidth {
+		t.Fatalf("combined: %+v", h)
+	}
+	w.SetMinSize(0, 0)
+	if w.sizeHints().Flags != PMaxSize {
+		t.Fatal("clearing minimum must preserve maximum")
+	}
+	w.SetMaxSize(0, 0)
+	if w.sizeHints().Flags != 0 {
+		t.Fatal("stale size constraints")
+	}
+}

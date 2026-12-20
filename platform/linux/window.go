@@ -100,7 +100,9 @@ func newWindow(p *Platform, opts platform.WindowOptions) (*Window, error) {
 	XSelectInput(p.dpy, w.xwin, eventMask)
 
 	// Set window manager size hints if constraints are given
-	w.applySizeHints()
+	if w.minWidth > 0 || w.minHeight > 0 || w.maxWidth > 0 || w.maxHeight > 0 {
+		w.applySizeHints()
+	}
 
 	// Pre-create cursors for each cursor shape
 	w.cursors[platform.CursorArrow] = XCreateFontCursor(p.dpy, xcArrow)
@@ -134,11 +136,36 @@ func newWindow(p *Platform, opts platform.WindowOptions) (*Window, error) {
 	return w, nil
 }
 
-// applySizeHints sets WM size hints if min/max constraints are set.
-// WM_NORMAL_HINTS (XSizeHints) format — simplified via _NET hints.
+func (w *Window) sizeHints() XSizeHints {
+	var hints XSizeHints
+	if w.minWidth > 0 || w.minHeight > 0 {
+		hints.Flags |= PMinSize
+		hints.MinWidth = int32(max(1, w.minWidth))
+		hints.MinHeight = int32(max(1, w.minHeight))
+	}
+	if w.maxWidth > 0 || w.maxHeight > 0 {
+		hints.Flags |= PMaxSize
+		// WM_NORMAL_HINTS always constrains both axes. Leave an unspecified
+		// axis free up to the X11 protocol's maximum window size.
+		hints.MaxWidth, hints.MaxHeight = 65535, 65535
+		if w.maxWidth > 0 {
+			hints.MaxWidth = int32(w.maxWidth)
+		}
+		if w.maxHeight > 0 {
+			hints.MaxHeight = int32(w.maxHeight)
+		}
+	}
+	return hints
+}
+
 func (w *Window) applySizeHints() {
-	// Simplified: just flush for now. Full WM_NORMAL_HINTS requires XSetWMNormalHints.
-	_ = w
+	if w.dpy == 0 || w.xwin == 0 {
+		return
+	}
+	// Also send zero flags when clearing the last constraint.
+	hints := w.sizeHints()
+	XSetWMNormalHints(w.dpy, w.xwin, &hints)
+	XFlush(w.dpy)
 }
 
 // ---- platform.Window interface implementation ----
@@ -271,11 +298,13 @@ func (w *Window) ShowDeferred() {
 func (w *Window) SetMinSize(width, height int) {
 	w.minWidth = width
 	w.minHeight = height
+	w.applySizeHints()
 }
 
 func (w *Window) SetMaxSize(width, height int) {
 	w.maxWidth = width
 	w.maxHeight = height
+	w.applySizeHints()
 }
 
 func (w *Window) SetCursor(cursor platform.CursorShape) {

@@ -14,7 +14,7 @@ type TabTheme int
 const (
 	// TabThemeNormal renders tabs with an underline indicator (default).
 	TabThemeNormal TabTheme = iota
-	// TabThemeCard renders tabs as bordered cards; the active tab has a white
+	// TabThemeCard renders tabs as bordered cards; the active tab uses the theme
 	// background and no bottom border.
 	TabThemeCard
 )
@@ -295,7 +295,7 @@ func (t *Tabs) Draw(buf *render.CommandBuffer) {
 	if t.theme == TabThemeCard {
 		buf.DrawRect(render.RectCmd{
 			Bounds:    headerBounds,
-			FillColor: uimath.ColorHex("#f3f3f3"),
+			FillColor: hoverSurface(t.config, 0.06),
 		}, 0, 1)
 	}
 
@@ -377,7 +377,7 @@ func (t *Tabs) drawHorizontalHeaders(buf *render.CommandBuffer, hb uimath.Rect) 
 				if hovered && !active {
 					buf.DrawRect(render.RectCmd{
 						Bounds:    uimath.NewRect(tabX, hb.Y, tabW, hb.Height-1),
-						FillColor: uimath.ColorHex("#f3f3f3"),
+						FillColor: hoverSurface(t.config, 0.06),
 					}, 0, 1)
 				}
 			}
@@ -463,14 +463,16 @@ func (t *Tabs) drawVerticalHeaders(buf *render.CommandBuffer, hb uimath.Rect) {
 
 			// Backgrounds
 			if active {
+				tint := cfg.PrimaryColor
+				tint.A = 0.10
 				buf.DrawRect(render.RectCmd{
 					Bounds:    uimath.NewRect(hb.X, tabY, tabW, tabH),
-					FillColor: uimath.ColorHex("#f2f3ff"),
+					FillColor: tint,
 				}, 0, 1)
 			} else if hovered {
 				buf.DrawRect(render.RectCmd{
 					Bounds:    uimath.NewRect(hb.X, tabY, tabW, tabH),
-					FillColor: uimath.ColorHex("#f3f3f3"),
+					FillColor: hoverSurface(t.config, 0.06),
 				}, 0, 1)
 			}
 
@@ -540,8 +542,7 @@ func (t *Tabs) drawCardTab(buf *render.CommandBuffer, x, y, w, h float32, active
 	radius := float32(4)
 
 	if active {
-		// Active card: white bg, border on top/left/right, no bottom border
-		// Draw white background covering the bottom border line
+		// The active surface covers the bottom border line.
 		buf.DrawRect(render.RectCmd{
 			Bounds:    uimath.NewRect(x, y, w, h),
 			FillColor: t.config.BgColor,
@@ -565,7 +566,7 @@ func (t *Tabs) drawCardTab(buf *render.CommandBuffer, x, y, w, h float32, active
 	} else if hovered {
 		buf.DrawRect(render.RectCmd{
 			Bounds:    uimath.NewRect(x, y, w, h),
-			FillColor: uimath.ColorHex("#f3f3f3"),
+			FillColor: hoverSurface(t.config, 0.06),
 		}, 0, 1)
 	}
 }

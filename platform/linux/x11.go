@@ -29,6 +29,7 @@ var (
 	fnXSync                 uintptr
 	fnXInternAtom           uintptr
 	fnXSetWMProtocols       uintptr
+	fnXSetWMNormalHints     uintptr
 	fnXGetWindowAttributes  uintptr
 	fnXResizeWindow         uintptr
 	fnXMoveWindow           uintptr
@@ -71,6 +72,7 @@ func init() {
 	fnXSync = sym("XSync")
 	fnXInternAtom = sym("XInternAtom")
 	fnXSetWMProtocols = sym("XSetWMProtocols")
+	fnXSetWMNormalHints = sym("XSetWMNormalHints")
 	fnXGetWindowAttributes = sym("XGetWindowAttributes")
 	fnXResizeWindow = sym("XResizeWindow")
 	fnXMoveWindow = sym("XMoveWindow")
@@ -338,6 +340,27 @@ func XSetWMProtocols(dpy Display, w XWindow, protocols *Atom, count int) Status 
 		uintptr(count),
 	)
 	return Status(r)
+}
+
+// XSizeHints mirrors Xutil.h. The flags field is a C long, followed by
+// seventeen C ints; Xlib handles packing them into the 32-bit wire format.
+type XSizeHints struct {
+	Flags                                          int
+	X, Y, Width, Height                            int32
+	MinWidth, MinHeight                            int32
+	MaxWidth, MaxHeight                            int32
+	WidthInc, HeightInc                            int32
+	MinAspectX, MinAspectY, MaxAspectX, MaxAspectY int32
+	BaseWidth, BaseHeight, WinGravity              int32
+}
+
+const (
+	PMinSize = 1 << 4
+	PMaxSize = 1 << 5
+)
+
+func XSetWMNormalHints(dpy Display, w XWindow, hints *XSizeHints) {
+	purego.SyscallN(fnXSetWMNormalHints, uintptr(dpy), uintptr(w), uintptr(unsafe.Pointer(hints)))
 }
 
 // XGetWindowAttributes retrieves window geometry and attributes.
